@@ -1,4 +1,5 @@
 import 'react-native-url-polyfill/auto';
+import { Platform } from 'react-native';
 import React, { useEffect, useRef, useCallback } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
@@ -15,6 +16,25 @@ import {
   Alert,
 } from 'react-native';
 import { useFonts } from 'expo-font';
+
+// Web: react-native's Alert.alert ignores its button specs in the browser,
+// so confirm dialogs (booking accept/reject, destructive actions) could
+// never fire their callbacks. Polyfill with window.alert/confirm; the
+// first non-cancel button becomes the affirmative action.
+if (Platform.OS === 'web') {
+  (Alert as any).alert = (title: string, message?: string, buttons?: any[]) => {
+    const w = globalThis as any;
+    if (!buttons || buttons.length === 0) {
+      w.alert?.(message ? `${title}\n\n${message}` : title);
+      return;
+    }
+    const ok = w.confirm?.(message ? `${title}\n\n${message}` : title);
+    const target = ok
+      ? buttons.find((b) => b.style !== 'cancel') ?? buttons[0]
+      : buttons.find((b) => b.style === 'cancel');
+    target?.onPress?.();
+  };
+}
 import {
   Poppins_400Regular,
   Poppins_500Medium,
