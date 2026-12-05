@@ -1,0 +1,121 @@
+name: deploy-staging
+
+on:
+  # First staging releases run manually; the job additionally gates the
+  # dispatched ref against the approved branch list below.
+  workflow_dispatch:
+
+concurrency:
+  # Serialized deployments: one staging deploy at a time.
+  group: servicehub-staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # Package lives under the repo owner's GHCR namespace; GITHUB_TOKEN
+      # with packages:write pushes. The VPS receives the exact image via
+      # docker save/load, so no registry credentials live on the host.
+      IMAGE: ghcr.io/jhingxpress/servicehub-web
+      EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
+      EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
+      # EXPO_PUBLIC_RECAPTCHA_SITE_KEY is intentionally absent: staging
+      # sign-in then fails at the captcha step until the site key is
+      # provided as an environment secret.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: guard - approved deploy ref only
+        # The approved release ref. Update to refs/heads/main once the web
+        # preview branch merges.
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/web-preview-support|refs/heads/main) ;;
+            *) echo "ref $GITHUB_REF is not approved for staging deploy"; exit 1 ;;
+          esac
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: install (committed lockfile)
+        run: npm ci
+
+      - name: typecheck
+        run: npm run typecheck
+
+      - name: export web bundle
+        run: npx expo export --platform web
+
+      - name: build + push image (commit-addressed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -f deploy/web/Dockerfile -t "$IMAGE:sha-$GITHUB_SHA" .
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA" | tee image-digest.txt
+          docker inspect --format '{{.Id}}' "$IMAGE:sha-$GITHUB_SHA" | tee image-id.txt
+
+      - name: verify pushed digest
+        run: |
+          DIGEST=$(cut -d@ -f2 image-digest.txt)
+          docker pull "$IMAGE@$DIGEST"
+          PULLED=$(docker inspect --format '{{.Id}}' "$IMAGE@$DIGEST")
+          [ "$PULLED" = "$(cat image-id.txt)" ] || { echo "digest pulls different image"; exit 1; }
+
+      - name: package image for VPS transfer
+        run: docker save "$IMAGE:sha-$GITHUB_SHA" | gzip > "servicehub-web-$GITHUB_SHA.tar.gz"
+
+      - name: install SSH deploy identity (host-key pinned)
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_HOST_KEY_ED25519: ${{ secrets.SERVICEHUB_VPS_HOST_KEY_ED25519 }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "$VPS_HOST ssh-ed25519 $VPS_HOST_KEY_ED25519" > ~/.ssh/known_hosts
+          printf '%s\n' "${{ secrets.SERVICEHUB_VPS_DEPLOY_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: stage image tar on VPS
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -P "$VPS_SSH_PORT" \
+            "servicehub-web-$GITHUB_SHA.tar.gz" \
+            "$VPS_DEPLOY_USER@$VPS_HOST:/opt/servicehub/releases/"
+
+      - name: load + activate release on VPS
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
+          $SSH "gunzip -c /opt/servicehub/releases/servicehub-web-$GITHUB_SHA.tar.gz | sudo -n /usr/local/sbin/servicehub-deploy load"
+          $SSH sudo -n /usr/local/sbin/servicehub-deploy activate "$IMAGE:sha-$GITHUB_SHA" "$GITHUB_SHA"
+
+      - name: verify running image + health on VPS
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
+          $SSH sudo -n /usr/local/sbin/servicehub-deploy status
+          VPS_IMAGE_ID=$($SSH sudo -n docker inspect -f '{{.Image}}' servicehub-web)
+          [ "$VPS_IMAGE_ID" = "$(cat image-id.txt)" ] \
+            || { echo "VPS image $VPS_IMAGE_ID != built $(cat image-id.txt)"; exit 1; }
+          HEALTHZ=$($SSH curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8090/healthz)
+          [ "$HEALTHZ" = 200 ] || { echo "healthz got $HEALTHZ, want 200"; exit 1; }
+          INDEX=$($SSH curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8090/)
+          [ "$INDEX" = 200 ] || { echo "index got $INDEX, want 200"; exit 1; }
+          echo "verified: image=$VPS_IMAGE_ID healthz=$HEALTHZ index=$INDEX"
