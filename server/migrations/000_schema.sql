@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS users (
   email         citext UNIQUE NOT NULL,
   password_hash text NOT NULL,               -- bcrypt (GoTrue-compatible cost 10)
   full_name     text NOT NULL DEFAULT '',
+  phone         text,
+  accepted_terms_at timestamptz,           -- non-null = marketplace onboarding done
   role          text NOT NULL CHECK (role IN ('customer','provider','admin')),
   status        text NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended','banned')),
   created_at    timestamptz NOT NULL DEFAULT now(),

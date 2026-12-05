@@ -35,8 +35,9 @@ async function seed() {
   const ids = {};
   for (const [email, pass, name, role] of users) {
     const { rows: [u] } = await pool.query(
-      'INSERT INTO users(email,password_hash,full_name,role) VALUES($1,$2,$3,$4) RETURNING id',
-      [email, pw(pass), name, role]);
+      `INSERT INTO users(email,password_hash,full_name,phone,accepted_terms_at,role)
+       VALUES($1,$2,$3,$4,now(),$5) RETURNING id`,
+      [email, pw(pass), name, '09171234567', role]);
     ids[email] = u.id;
   }
   const provId = ids['provider1@staging.servicehub.local']; // providers.id = user id
