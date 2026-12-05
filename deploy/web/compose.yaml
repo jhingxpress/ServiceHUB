@@ -1,0 +1,22 @@
+# Reference copy of the VPS deployment at /opt/servicehub/compose.yaml.
+# Project name is explicit; must not collide with ptwoc-staging.
+name: servicehub
+
+services:
+  web:
+    image: servicehub-web:${SERVICEHUB_IMAGE_TAG:?SERVICEHUB_IMAGE_TAG must be set}
+    container_name: servicehub-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8080"   # loopback-only; reached via SSH tunnel
+    networks: [servicehub]
+    deploy:
+      resources:
+        limits: { memory: 256m, cpus: '0.5' }
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "3" }
+
+networks:
+  servicehub:
+    name: servicehub
