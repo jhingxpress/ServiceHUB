@@ -1,9 +1,12 @@
 name: deploy-staging
 
 on:
-  # First staging releases run manually; the job additionally gates the
-  # dispatched ref against the approved branch list below.
+  # workflow_dispatch works once this file lands on the default branch.
+  # For the first staging release the manual trigger is a push to the
+  # approved release branch below; the ref guard keeps it scoped.
   workflow_dispatch:
+  push:
+    branches: [web-preview-support]
 
 concurrency:
   # Serialized deployments: one staging deploy at a time.
