@@ -6,6 +6,7 @@ const path = require('path');
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 
+require('pg').types.setTypeParser(1700, parseFloat);
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 
 async function migrate() {

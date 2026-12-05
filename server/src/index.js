@@ -9,6 +9,9 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { migrate, seed } = require('./migrate');
 
+// numeric -> float (clients call .toFixed etc.; pg would return strings)
+require('pg').types.setTypeParser(1700, parseFloat);
+
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const JWT_SECRET = process.env.JWT_SECRET;
 const PORT = Number(process.env.PORT || 8080);
