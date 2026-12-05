@@ -13,6 +13,7 @@ P "health"; ck "api /healthz" "$(curl -s -o /dev/null -w '%{http_code}' $B/healt
 C1=$(sudo -n /usr/local/sbin/servicehub-deploy seed-env | sed -n 's/^SEED_CUSTOMER_PASSWORD=//p')
 C2=$(sudo -n /usr/local/sbin/servicehub-deploy seed-env | sed -n 's/^SEED_CUSTOMER2_PASSWORD=//p')
 P1=$(sudo -n /usr/local/sbin/servicehub-deploy seed-env | sed -n 's/^SEED_PROVIDER_PASSWORD=//p')
+P2=$(sudo -n /usr/local/sbin/servicehub-deploy seed-env | sed -n 's/^SEED_PROVIDER2_PASSWORD=//p')
 
 P "login customer1"
 L1=$(curl -s -X POST $B/v1/auth/login -H 'content-type: application/json' -d "{\"email\":\"customer1@staging.servicehub.local\",\"password\":\"$C1\"}")
@@ -60,6 +61,39 @@ ck "customer2 list excludes booking" "$(curl -s $B/v1/bookings -H "Authorization
 ck "customer role cannot do provider transition -> 400" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT3" -H 'content-type: application/json' -d '{"status":"accepted"}')" 400
 ck "booking still accepted (unchanged)" "$(curl -s $B/v1/bookings/$BID -H "Authorization: Bearer $AT1" | J "['booking']['status']")" accepted
 ck "rest bookings scoped" "$(curl -s $B/v1/rest/bookings -H "Authorization: Bearer $AT3" | J "['rows'].__len__()")" 0
+
+P "provider lifecycle chain (typed route)"
+ck "repeat accept -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"accepted"}')" 409
+ck "skip ahead pending->... accepted->in_progress -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"in_progress"}')" 409
+ck "accepted -> on_the_way" "$(curl -s -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"on_the_way"}' | J "['booking']['status']")" on_the_way
+ck "on_the_way -> arrived" "$(curl -s -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"arrived"}' | J "['booking']['status']")" arrived
+ck "arrived -> in_progress" "$(curl -s -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"in_progress"}' | J "['booking']['status']")" in_progress
+ck "customer cancel in_progress -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d '{"status":"cancelled"}')" 409
+ck "in_progress -> completed" "$(curl -s -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"completed"}' | J "['booking']['status']")" completed
+ck "completed terminal -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"on_the_way"}')" 409
+
+P "reject path"
+BK2=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-16T10:00:00Z\",\"address\":\"2 Test St\"}")
+BID2=$(echo "$BK2" | J "['booking']['id']")
+ck "booking2 rejected" "$(curl -s -X PATCH $B/v1/bookings/$BID2/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"rejected"}' | J "['booking']['status']")" rejected
+ck "rejected terminal -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/bookings/$BID2/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"accepted"}')" 409
+
+P "cancel path (rest PATCH parity)"
+BK3=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-17T10:00:00Z\",\"address\":\"3 Test St\"}")
+BID3=$(echo "$BK3" | J "['booking']['id']")
+curl -s -X PATCH $B/v1/bookings/$BID3/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"accepted"}' >/dev/null
+ck "rest cancel accepted booking" "$(curl -s -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$BID3\",\"patch\":{\"status\":\"cancelled\"}}" | J "['rows'][0]['status']")" cancelled
+ck "cancelled terminal -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$BID3\",\"patch\":{\"status\":\"cancelled\"}}")" 409
+ck "customer2 rest PATCH -> 404" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT3" -H 'content-type: application/json' -d "{\"id\":\"$BID\",\"patch\":{\"status\":\"cancelled\"}}")" 404
+
+P "unrelated provider blocked"
+LP2=$(curl -s -X POST $B/v1/auth/login -H 'content-type: application/json' -d "{\"email\":\"provider2@staging.servicehub.local\",\"password\":\"$P2\"}")
+ATP2=$(echo "$LP2" | J "['access_token']")
+ck "provider2 login" "$([ -n "$ATP2" ] && [ "$ATP2" != None ] && echo yes)" yes
+ck "provider2 GET booking -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$BID -H "Authorization: Bearer $ATP2")" 404
+ck "provider2 PATCH (provider-valid transition) -> 404" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/bookings/$BID/status -H "Authorization: Bearer $ATP2" -H 'content-type: application/json' -d '{"status":"accepted"}')" 404
+ck "provider2 list excludes booking" "$(curl -s "$B/v1/bookings" -H "Authorization: Bearer $ATP2" | grep -c "$BID" || true)" 0
+ck "provider2 rest PATCH -> 404" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $ATP2" -H 'content-type: application/json' -d "{\"id\":\"$BID\",\"patch\":{\"status\":\"accepted\"}}")" 404
 
 P "refresh rotation"
 R=$(curl -s -X POST $B/v1/auth/refresh -H 'content-type: application/json' -d "{\"refresh_token\":\"$RT1\"}")

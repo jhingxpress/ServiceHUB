@@ -32,6 +32,7 @@ async function seed() {
     ['customer1@staging.servicehub.local', process.env.SEED_CUSTOMER_PASSWORD || '!disabled!', 'Staging Customer One', 'customer'],
     ['customer2@staging.servicehub.local', process.env.SEED_CUSTOMER2_PASSWORD || '!disabled!', 'Staging Customer Two', 'customer'],
     ['provider1@staging.servicehub.local', process.env.SEED_PROVIDER_PASSWORD || '!disabled!', 'Staging Provider One', 'provider'],
+    ['provider2@staging.servicehub.local', process.env.SEED_PROVIDER2_PASSWORD || '!disabled!', 'Staging Provider Two', 'provider'],
   ];
   const ids = {};
   for (const [email, pass, name, role] of users) {
@@ -46,6 +47,11 @@ async function seed() {
     `INSERT INTO providers(id,business_name,status,bio)
      VALUES($1,'Staging Home Services Co','approved','Synthetic staging provider') RETURNING id`,
     [provId]);
+  const prov2Id = ids['provider2@staging.servicehub.local'];
+  await pool.query(
+    `INSERT INTO providers(id,business_name,status,bio)
+     VALUES($1,'Staging Rival Services','approved','Synthetic staging provider without assignments')`,
+    [prov2Id]);
   const { rows: cats } = await pool.query(
     `INSERT INTO categories(slug,name,icon,color,is_parent,sort) VALUES
        ('cleaning','Cleaning','sparkles','#3b82f6',true,1),

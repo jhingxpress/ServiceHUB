@@ -175,8 +175,15 @@ fastify.get('/v1/bookings/:id', { preHandler: fastify.auth }, async (req, reply)
   return { booking: b };
 });
 
-const PROVIDER_TRANSITIONS = { accepted: ['pending'], declined: ['pending'], in_progress: ['accepted'], completed: ['in_progress'] };
-const CUSTOMER_TRANSITIONS = { cancelled: ['pending', 'accepted'] };
+const PROVIDER_TRANSITIONS = {
+  accepted: ['pending'],
+  rejected: ['pending'],
+  on_the_way: ['accepted'],
+  arrived: ['on_the_way'],
+  in_progress: ['arrived'],
+  completed: ['in_progress'],
+};
+const CUSTOMER_TRANSITIONS = { cancelled: ['pending', 'accepted', 'on_the_way', 'arrived'] };
 
 fastify.patch('/v1/bookings/:id/status', { preHandler: fastify.auth }, async (req, reply) => {
   const target = (req.body || {}).status;
