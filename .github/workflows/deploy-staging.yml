@@ -2,8 +2,8 @@ name: deploy-staging
 
 on:
   # workflow_dispatch works once this file lands on the default branch.
-  # For the first staging release the manual trigger is a push to the
-  # approved release branch below; the ref guard keeps it scoped.
+  # For staging the manual trigger is a push to the approved release
+  # branch below; the ref guard keeps it scoped.
   workflow_dispatch:
   push:
     branches: [web-preview-support]
@@ -21,10 +21,11 @@ jobs:
       contents: read
       packages: write
     env:
-      # Package lives under the repo owner's GHCR namespace; GITHUB_TOKEN
-      # with packages:write pushes. The VPS receives the exact image via
+      # Packages live under the repo owner's GHCR namespace; GITHUB_TOKEN
+      # with packages:write pushes. The VPS receives the exact images via
       # docker save/load, so no registry credentials live on the host.
-      IMAGE: ghcr.io/jhingxpress/servicehub-web
+      IMAGE_WEB: ghcr.io/jhingxpress/servicehub-web
+      IMAGE_API: ghcr.io/jhingxpress/servicehub-api
       EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
       EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
       # reCAPTCHA v3 site key (browser-visible by design). Pulled from the
@@ -55,28 +56,37 @@ jobs:
       - name: typecheck
         run: npm run typecheck
 
+      - name: API syntax check
+        run: node --check server/src/index.js && node --check server/src/migrate.js
+
       - name: export web bundle
         run: npx expo export --platform web
 
-      - name: build + push image (commit-addressed)
+      - name: build + push images (commit-addressed)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker build -f deploy/web/Dockerfile -t "$IMAGE:sha-$GITHUB_SHA" .
-          docker push "$IMAGE:sha-$GITHUB_SHA"
-          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA" | tee image-digest.txt
-          docker inspect --format '{{.Id}}' "$IMAGE:sha-$GITHUB_SHA" | tee image-id.txt
+          docker build -f deploy/web/Dockerfile -t "$IMAGE_WEB:sha-$GITHUB_SHA" .
+          docker build -f deploy/api/Dockerfile -t "$IMAGE_API:sha-$GITHUB_SHA" .
+          docker push "$IMAGE_WEB:sha-$GITHUB_SHA"
+          docker push "$IMAGE_API:sha-$GITHUB_SHA"
+          docker inspect --format '{{.Id}}' "$IMAGE_WEB:sha-$GITHUB_SHA" | tee image-id-web.txt
+          docker inspect --format '{{.Id}}' "$IMAGE_API:sha-$GITHUB_SHA" | tee image-id-api.txt
 
-      - name: verify pushed digest
+      - name: verify pushed digests
         run: |
-          DIGEST=$(cut -d@ -f2 image-digest.txt)
-          docker pull "$IMAGE@$DIGEST"
-          PULLED=$(docker inspect --format '{{.Id}}' "$IMAGE@$DIGEST")
-          [ "$PULLED" = "$(cat image-id.txt)" ] || { echo "digest pulls different image"; exit 1; }
+          for name in web api; do
+            DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "ghcr.io/jhingxpress/servicehub-$name:sha-$GITHUB_SHA" | cut -d@ -f2)
+            docker pull "ghcr.io/jhingxpress/servicehub-$name@$DIGEST"
+            PULLED=$(docker inspect --format '{{.Id}}' "ghcr.io/jhingxpress/servicehub-$name@$DIGEST")
+            [ "$PULLED" = "$(cat image-id-$name.txt)" ] || { echo "$name digest pulls different image"; exit 1; }
+          done
 
-      - name: package image for VPS transfer
-        run: docker save "$IMAGE:sha-$GITHUB_SHA" | gzip > "servicehub-web-$GITHUB_SHA.tar.gz"
+      - name: package images for VPS transfer
+        run: |
+          docker save "$IMAGE_WEB:sha-$GITHUB_SHA" | gzip > "servicehub-web-$GITHUB_SHA.tar.gz"
+          docker save "$IMAGE_API:sha-$GITHUB_SHA" | gzip > "servicehub-api-$GITHUB_SHA.tar.gz"
 
       - name: install SSH deploy identity (host-key pinned)
         env:
@@ -88,14 +98,14 @@ jobs:
           printf '%s\n' "${{ secrets.SERVICEHUB_VPS_DEPLOY_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
 
-      - name: stage image tar on VPS
+      - name: stage image tars on VPS
         env:
           VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
           VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
           VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
         run: |
           scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -P "$VPS_SSH_PORT" \
-            "servicehub-web-$GITHUB_SHA.tar.gz" \
+            "servicehub-web-$GITHUB_SHA.tar.gz" "servicehub-api-$GITHUB_SHA.tar.gz" \
             "$VPS_DEPLOY_USER@$VPS_HOST:/opt/servicehub/releases/"
 
       - name: load + activate release on VPS
@@ -106,9 +116,11 @@ jobs:
         run: |
           SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
           $SSH "gunzip -c /opt/servicehub/releases/servicehub-web-$GITHUB_SHA.tar.gz | sudo -n /usr/local/sbin/servicehub-deploy load"
-          $SSH sudo -n /usr/local/sbin/servicehub-deploy activate "$IMAGE:sha-$GITHUB_SHA" "$GITHUB_SHA"
+          $SSH "gunzip -c /opt/servicehub/releases/servicehub-api-$GITHUB_SHA.tar.gz | sudo -n /usr/local/sbin/servicehub-deploy load"
+          $SSH sudo -n /usr/local/sbin/servicehub-deploy activate \
+            "$GITHUB_SHA" "$IMAGE_WEB:sha-$GITHUB_SHA" "$IMAGE_API:sha-$GITHUB_SHA"
 
-      - name: verify running image + health on VPS
+      - name: verify running images + health on VPS
         env:
           VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
           VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
@@ -116,14 +128,15 @@ jobs:
         run: |
           SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
           # Sudoers is scoped to the wrapper only; its status reports the
-          # running image id, health, restarts, and /healthz.
+          # running image ids, health, restarts, and /healthz results.
           $SSH sudo -n /usr/local/sbin/servicehub-deploy status | tee deploy-status.txt
-          grep -q "id=$(cat image-id.txt)" deploy-status.txt \
-            || { echo "running image id mismatch; wanted $(cat image-id.txt)"; exit 1; }
-          grep -q 'health=healthy' deploy-status.txt \
-            || { echo "container not healthy"; exit 1; }
-          grep -q 'healthz: 200' deploy-status.txt \
-            || { echo "healthz not 200"; exit 1; }
+          grep -qE "^web .*id=$(cat image-id-web.txt)" deploy-status.txt \
+            || { echo "web image id mismatch"; exit 1; }
+          grep -qE "^api .*id=$(cat image-id-api.txt)" deploy-status.txt \
+            || { echo "api image id mismatch"; exit 1; }
+          grep -q 'web healthz: 200' deploy-status.txt || { echo "web healthz not 200"; exit 1; }
+          grep -q 'api healthz: 200' deploy-status.txt || { echo "api healthz not 200"; exit 1; }
+          grep -qE '^db .*health=healthy' deploy-status.txt || { echo "db not healthy"; exit 1; }
           INDEX=$($SSH curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8090/)
-          [ "$INDEX" = 200 ] || { echo "index got $INDEX, want 200"; exit 1; }
-          echo "verified: image_id=$(cat image-id.txt) healthz=200 index=$INDEX"
+          [ "$INDEX" = 200 ] || { echo "web index got $INDEX, want 200"; exit 1; }
+          echo "verified: web_id=$(cat image-id-web.txt) api_id=$(cat image-id-api.txt) index=$INDEX"
