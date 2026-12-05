@@ -12,6 +12,13 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8090:8080"   # loopback-only; private access via SSH tunnel
+      - "8443:8443"             # HTTPS preview, basic-auth gated (approved testers)
+    volumes:
+      # Separate certbot lineage for the IP cert (LE shortlived profile).
+      # Read-only; renewal deploy-hook reloads this container's nginx.
+      - /etc/letsencrypt/live/servicehub-ip:/etc/letsencrypt/live/servicehub-ip:ro
+      - /etc/letsencrypt/archive/servicehub-ip:/etc/letsencrypt/archive/servicehub-ip:ro
+      - /opt/servicehub/htpasswd:/etc/nginx/servicehub.htpasswd:ro
     networks: [servicehub]
     deploy:
       resources:
