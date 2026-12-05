@@ -222,8 +222,9 @@ fastify.get('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) 
   const { table } = req.params;
   if (!REST_TABLES.has(table)) return reply.code(404).send({ error: 'unknown table' });
   const scope = req.user.role === 'admin' ? 'true' : (ROW_SCOPE[table] || 'true');
+  const params = scope.includes('$1') ? [req.user.sub] : [];
   try {
-    const { rows } = await pool.query(`SELECT * FROM "${table}" WHERE ${scope}`, [req.user.sub]);
+    const { rows } = await pool.query(`SELECT * FROM "${table}" WHERE ${scope}`, params);
     return { rows };
   } catch (e) {
     req.log.warn({ table, err: e.message }, 'rest query failed');
