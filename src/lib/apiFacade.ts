@@ -243,22 +243,28 @@ function expandEmbeds(table: string, rows: any[], items: string[]) {
   }
 }
 
+function getPath(r: any, col: string) {
+  // supports dotted paths on embedded objects: 'provider.status'
+  return col.split('.').reduce((o: any, k) => (o == null ? o : o[k]), r);
+}
+
 function applyFilters(rows: any[], ops: { type: string; args: any[] }[]): any[] {
   let out = rows;
   for (const { type, args } of ops) {
     const [col, val] = args;
+    const v = (r: any) => getPath(r, col);
     switch (type) {
-      case 'eq': out = out.filter((r) => r[col] === val || String(r[col]) === String(val)); break;
-      case 'neq': out = out.filter((r) => r[col] !== val && String(r[col]) !== String(val)); break;
-      case 'in': out = out.filter((r) => val.includes(r[col]) || val.map(String).includes(String(r[col]))); break;
-      case 'is': out = out.filter((r) => (val === null ? r[col] == null : r[col] === val)); break;
-      case 'gte': out = out.filter((r) => r[col] >= val); break;
-      case 'lte': out = out.filter((r) => r[col] <= val); break;
-      case 'gt': out = out.filter((r) => r[col] > val); break;
-      case 'lt': out = out.filter((r) => r[col] < val); break;
+      case 'eq': out = out.filter((r) => v(r) === val || String(v(r)) === String(val)); break;
+      case 'neq': out = out.filter((r) => v(r) !== val && String(v(r)) !== String(val)); break;
+      case 'in': out = out.filter((r) => val.includes(v(r)) || val.map(String).includes(String(v(r)))); break;
+      case 'is': out = out.filter((r) => (val === null ? v(r) == null : v(r) === val)); break;
+      case 'gte': out = out.filter((r) => v(r) >= val); break;
+      case 'lte': out = out.filter((r) => v(r) <= val); break;
+      case 'gt': out = out.filter((r) => v(r) > val); break;
+      case 'lt': out = out.filter((r) => v(r) < val); break;
       case 'order': {
         const dir = args[1]?.ascending === false ? -1 : 1;
-        out = [...out].sort((a, b) => (a[col] > b[col] ? dir : a[col] < b[col] ? -dir : 0));
+        out = [...out].sort((a, b) => (v(a) > v(b) ? dir : v(a) < v(b) ? -dir : 0));
         break;
       }
       case 'limit': out = out.slice(0, args[0]); break;
@@ -267,14 +273,14 @@ function applyFilters(rows: any[], ops: { type: string; args: any[] }[]): any[] 
         // minimal: "col.eq.val,col.eq.val" inside parens
         const exprs = val.replace(/^\(|\)$/g, '').split(',');
         out = out.filter((r) => exprs.some((e: string) => {
-          const [c, op, v] = e.split('.');
-          return op === 'eq' ? String(r[c]) === v : false;
+          const [c, op, vv] = e.split('.');
+          return op === 'eq' ? String(getPath(r, c)) === vv : false;
         }));
         break;
       }
       case 'like': case 'ilike': {
         const re = new RegExp('^' + String(val).replace(/%/g, '.*') + '$', type === 'ilike' ? 'i' : '');
-        out = out.filter((r) => re.test(String(r[col] ?? '')));
+        out = out.filter((r) => re.test(String(v(r) ?? '')));
         break;
       }
       default: break;
@@ -305,9 +311,10 @@ function buildQuery(table: string) {
     }
     const rows = await rowsFor(table);
     const { all, items } = parseSelect(state.select || '*');
-    let picked = applyFilters(rows, state.ops);
     const embeds = items.filter((i) => i.includes('('));
-    if (embeds.length) expandEmbeds(table, picked, embeds);
+    // Embeds first: dotted filters like 'provider.status' need them.
+    if (embeds.length) expandEmbeds(table, rows, embeds);
+    let picked = applyFilters(rows, state.ops);
     if (!all && items.length) {
       const cols = items.filter((i) => !i.includes('('));
       picked = picked.map((r) => {

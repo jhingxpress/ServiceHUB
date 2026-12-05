@@ -29,10 +29,14 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 CREATE INDEX IF NOT EXISTS refresh_tokens_user_idx ON refresh_tokens(user_id);
 
 CREATE TABLE IF NOT EXISTS categories (
-  id    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  slug  text UNIQUE NOT NULL,
-  name  text NOT NULL,
-  sort  int NOT NULL DEFAULT 0
+  id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug      text UNIQUE NOT NULL,
+  name      text NOT NULL,
+  icon      text,
+  color     text,
+  is_parent boolean NOT NULL DEFAULT true,
+  parent_id uuid,
+  sort      int NOT NULL DEFAULT 0
 );
 
 -- providers.id IS the user's id (matches the hosted schema, where
@@ -45,9 +49,15 @@ CREATE TABLE IF NOT EXISTS providers (
   business_status text NOT NULL DEFAULT 'offline',
   is_verified   boolean NOT NULL DEFAULT false,
   is_featured   boolean NOT NULL DEFAULT false,
-  marketplace_status text NOT NULL DEFAULT 'listed',
+  is_available  boolean NOT NULL DEFAULT true,
+  marketplace_status text NOT NULL DEFAULT 'live',
   rating        numeric(3,2) NOT NULL DEFAULT 0,
+  total_reviews int NOT NULL DEFAULT 0,
   total_bookings int NOT NULL DEFAULT 0,
+  category_id   uuid REFERENCES categories(id),
+  profile_photo_url text,
+  business_logo text,
+  deleted_at    timestamptz,
   created_at    timestamptz NOT NULL DEFAULT now()
 );
 
@@ -55,10 +65,11 @@ CREATE TABLE IF NOT EXISTS services (
   id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   provider_id  uuid NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
   category_id  uuid REFERENCES categories(id),
-  title        text NOT NULL,
+  name         text NOT NULL,
   description  text NOT NULL DEFAULT '',
-  base_price   numeric(10,2) NOT NULL DEFAULT 0,
+  price        numeric(10,2) NOT NULL DEFAULT 0,
   is_active    boolean NOT NULL DEFAULT true,
+  deleted_at   timestamptz,
   created_at   timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS services_provider_idx ON services(provider_id);

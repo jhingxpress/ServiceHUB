@@ -105,7 +105,7 @@ fastify.get('/v1/me', { preHandler: fastify.auth }, async (req) => {
 fastify.get('/v1/services', { preHandler: fastify.auth }, async (req) => {
   const { category } = req.query || {};
   const { rows } = await pool.query(
-    `SELECT s.id, s.title, s.description, s.base_price, s.is_active,
+    `SELECT s.id, s.name, s.description, s.price, s.is_active,
             c.slug AS category, p.business_name AS provider_name, s.provider_id
        FROM services s
        LEFT JOIN categories c ON c.id = s.category_id
@@ -121,7 +121,7 @@ fastify.get('/v1/services', { preHandler: fastify.auth }, async (req) => {
 const BOOKING_SELECT = `
   SELECT b.id, b.customer_id, b.provider_id, b.service_id, b.status,
          b.scheduled_at, b.address, b.notes, b.price, b.created_at,
-         s.title AS service_title, p.business_name AS provider_name,
+         s.name AS service_title, p.business_name AS provider_name,
          cu.full_name AS customer_name
     FROM bookings b
     LEFT JOIN services s ON s.id = b.service_id
@@ -132,12 +132,12 @@ fastify.post('/v1/bookings', { preHandler: fastify.auth }, async (req, reply) =>
   if (req.user.role !== 'customer') return reply.code(403).send({ error: 'customers only' });
   const { service_id, scheduled_at, address, notes } = req.body || {};
   const { rows: [svc] } = await pool.query(
-    'SELECT id, provider_id, base_price FROM services WHERE id=$1 AND is_active', [service_id]);
+    'SELECT id, provider_id, price FROM services WHERE id=$1 AND is_active', [service_id]);
   if (!svc) return reply.code(404).send({ error: 'service not found' });
   const { rows: [b] } = await pool.query(
     `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price)
      VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-    [req.user.sub, svc.provider_id, service_id, scheduled_at || null, address || '', notes || '', svc.base_price]);
+    [req.user.sub, svc.provider_id, service_id, scheduled_at || null, address || '', notes || '', svc.price]);
   const { rows: [full] } = await pool.query(`${BOOKING_SELECT} WHERE b.id=$1`, [b.id]);
   return reply.code(201).send({ booking: full });
 });

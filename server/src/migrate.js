@@ -46,12 +46,18 @@ async function seed() {
      VALUES($1,'Staging Home Services Co','approved','Synthetic staging provider') RETURNING id`,
     [provId]);
   const { rows: cats } = await pool.query(
-    `INSERT INTO categories(slug,name,sort) VALUES
-       ('cleaning','Cleaning',1),('plumbing','Plumbing',2),('electrical','Electrical',3)
+    `INSERT INTO categories(slug,name,icon,color,is_parent,sort) VALUES
+       ('cleaning','Cleaning','sparkles','#3b82f6',true,1),
+       ('plumbing','Plumbing','wrench','#10b981',true,2),
+       ('electrical','Electrical','zap','#f59e0b',true,3)
      ON CONFLICT (slug) DO NOTHING RETURNING id, slug`);
   const cat = Object.fromEntries(cats.map((c) => [c.slug, c.id]));
   await pool.query(
-    `INSERT INTO services(provider_id,category_id,title,description,base_price) VALUES
+    `UPDATE providers SET category_id=$2, is_verified=true, is_available=true,
+       is_featured=true, rating=4.8, total_reviews=5, marketplace_status='live' WHERE id=$1`,
+    [prov.id, cat.cleaning || null]);
+  await pool.query(
+    `INSERT INTO services(provider_id,category_id,name,description,price) VALUES
        ($1,$2,'Standard Home Cleaning','Synthetic staging service',1200.00),
        ($1,$3,'Leak Repair','Synthetic staging service',800.00)`,
     [prov.id, cat.cleaning || null, cat.plumbing || null]);
