@@ -129,6 +129,9 @@ const auth = {
   async signUp() { return { data: { user: null, session: null }, error: { message: 'public signup disabled in staging' } }; },
   async signInWithOAuth() { return { data: {}, error: { message: 'oauth not yet available on self-hosted backend' } }; },
   async resetPasswordForEmail() { return { data: {}, error: { message: 'password reset not yet available on self-hosted backend' } }; },
+  async updateUser() { return { data: { user: session?.user ?? null }, error: { message: 'user update not yet available on self-hosted backend' } }; },
+  async resend() { return { data: {}, error: { message: 'email resend not yet available on self-hosted backend' } }; },
+  async exchangeCodeForSession() { return { data: { session: null, user: null }, error: { message: 'oauth exchange not yet available on self-hosted backend' } }; },
 };
 
 // ---------- relation/embed resolution ----------
@@ -361,9 +364,22 @@ const facade: any = {
     return { data: status < 400 ? body : null, error: status >= 400 ? { message: body.error || 'rpc failed' } : null };
   },
   channel: () => {
-    const ch: any = { on: () => ch, subscribe: () => ch, unsubscribe: () => ch };
+    // Realtime stub: returns a no-op channel. Supabase-js semantics are a
+    // chainable object; subscription data arrives via refetch for now —
+    // the SSE events endpoint lands with the realtime slice.
+    const ch: any = {
+      on: () => ch,
+      subscribe: () => ch,
+      unsubscribe: async () => 'ok',
+      send: async () => 'ok',
+      track: async () => {},
+      presenceState: () => ({}),
+    };
     return ch;
   },
+  removeChannel: async () => ({ status: 'ok', error: null }),
+  removeAllChannels: async () => [],
+  getChannels: () => [],
   storage: {
     from: () => ({
       getPublicUrl: () => ({ data: { publicUrl: '' } }),
