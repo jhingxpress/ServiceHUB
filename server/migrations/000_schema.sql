@@ -81,7 +81,8 @@ CREATE TABLE IF NOT EXISTS bookings (
   provider_id  uuid NOT NULL REFERENCES providers(id),
   service_id   uuid REFERENCES services(id),
   status       text NOT NULL DEFAULT 'pending'
-               CHECK (status IN ('pending','accepted','declined','in_progress','completed','cancelled')),
+               CHECK (status IN ('pending','accepted','rejected','on_the_way','arrived',
+                                 'in_progress','completed','cancelled','disputed')),
   scheduled_at timestamptz,
   scheduled_date date,
   scheduled_time time,
