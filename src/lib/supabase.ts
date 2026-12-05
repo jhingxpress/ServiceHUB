@@ -16,11 +16,14 @@ if (!supabaseUrl || !supabaseAnonKey) {
 // API (same-origin '/api' path, proxied by the preview nginx). Mobile and
 // web builds without it keep using hosted Supabase unchanged.
 import { Platform } from 'react-native';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { apiFacade } from './apiFacade';
 
 const useApiBackend = Platform.OS === 'web' && !!process.env.EXPO_PUBLIC_API_BASE;
 
-export const supabase: any = useApiBackend
+// Typed as SupabaseClient so call sites keep their inference; the facade
+// implements the subset of the surface the app uses.
+export const supabase = (useApiBackend
   ? apiFacade
   : createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
@@ -30,4 +33,4 @@ export const supabase: any = useApiBackend
     detectSessionInUrl: false,
     flowType: 'pkce',
   },
-});
+})) as unknown as SupabaseClient;
