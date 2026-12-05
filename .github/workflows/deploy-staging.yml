@@ -113,12 +113,15 @@ jobs:
           VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
         run: |
           SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
-          $SSH sudo -n /usr/local/sbin/servicehub-deploy status
-          VPS_IMAGE_ID=$($SSH sudo -n docker inspect -f '{{.Image}}' servicehub-web)
-          [ "$VPS_IMAGE_ID" = "$(cat image-id.txt)" ] \
-            || { echo "VPS image $VPS_IMAGE_ID != built $(cat image-id.txt)"; exit 1; }
-          HEALTHZ=$($SSH curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8090/healthz)
-          [ "$HEALTHZ" = 200 ] || { echo "healthz got $HEALTHZ, want 200"; exit 1; }
+          # Sudoers is scoped to the wrapper only; its status reports the
+          # running image id, health, restarts, and /healthz.
+          $SSH sudo -n /usr/local/sbin/servicehub-deploy status | tee deploy-status.txt
+          grep -q "id=$(cat image-id.txt)" deploy-status.txt \
+            || { echo "running image id mismatch; wanted $(cat image-id.txt)"; exit 1; }
+          grep -q 'health=healthy' deploy-status.txt \
+            || { echo "container not healthy"; exit 1; }
+          grep -q 'healthz: 200' deploy-status.txt \
+            || { echo "healthz not 200"; exit 1; }
           INDEX=$($SSH curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8090/)
           [ "$INDEX" = 200 ] || { echo "index got $INDEX, want 200"; exit 1; }
-          echo "verified: image=$VPS_IMAGE_ID healthz=$HEALTHZ index=$INDEX"
+          echo "verified: image_id=$(cat image-id.txt) healthz=200 index=$INDEX"
