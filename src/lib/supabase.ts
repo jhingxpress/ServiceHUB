@@ -12,7 +12,17 @@ if (!supabaseUrl || !supabaseAnonKey) {
   );
 }
 
-export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+// On web, EXPO_PUBLIC_API_BASE points the app at the self-hosted ServiceHub
+// API (same-origin '/api' path, proxied by the preview nginx). Mobile and
+// web builds without it keep using hosted Supabase unchanged.
+import { Platform } from 'react-native';
+import { apiFacade } from './apiFacade';
+
+const useApiBackend = Platform.OS === 'web' && !!process.env.EXPO_PUBLIC_API_BASE;
+
+export const supabase: any = useApiBackend
+  ? apiFacade
+  : createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
     storage: AsyncStorage,
     autoRefreshToken: true,

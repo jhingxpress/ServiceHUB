@@ -34,6 +34,10 @@ jobs:
       # (execute() rejects at the captcha step). The matching SECRET key
       # lives only in the Supabase Edge Function env, never in the bundle.
       EXPO_PUBLIC_RECAPTCHA_SITE_KEY: ${{ secrets.EXPO_PUBLIC_RECAPTCHA_SITE_KEY }}
+      # Self-hosted backend for the web build: same-origin '/api' path,
+      # proxied by the preview nginx to servicehub-api. Mobile builds keep
+      # the hosted Supabase config above.
+      EXPO_PUBLIC_API_BASE: /api
     steps:
       - uses: actions/checkout@v4
 
@@ -62,6 +66,12 @@ jobs:
 
       - name: export web bundle
         run: npx expo export --platform web
+
+      - name: no hosted-Supabase calls in bundle
+        run: |
+          if grep -r "tnxepxdgqaikmnoyubyn.supabase.co" dist/; then
+            echo "bundle still references hosted Supabase"; exit 1
+          fi
 
       - name: build + push images (commit-addressed)
         env:
@@ -143,3 +153,14 @@ jobs:
           INDEX=$($SSH curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8090/)
           [ "$INDEX" = 200 ] || { echo "web index got $INDEX, want 200"; exit 1; }
           echo "verified: web_id=$(cat image-id-web.txt) api_id=$(cat image-id-api.txt) index=$INDEX"
+
+      - name: run API smoke suite on VPS
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
+          scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -P "$VPS_SSH_PORT" \
+            scripts/api-smoke.sh "$VPS_DEPLOY_USER@$VPS_HOST:/tmp/api-smoke.sh"
+          $SSH "bash /tmp/api-smoke.sh"

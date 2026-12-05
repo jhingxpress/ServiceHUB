@@ -148,9 +148,9 @@ fastify.get('/v1/bookings', { preHandler: fastify.auth }, async (req) => {
   if (role === 'customer') {
     ({ rows } = await pool.query(`${BOOKING_SELECT} WHERE b.customer_id=$1 ORDER BY b.created_at DESC`, [sub]));
   } else if (role === 'provider') {
+    // providers.id = user id; bookings.provider_id = that same id.
     ({ rows } = await pool.query(
-      `${BOOKING_SELECT} JOIN providers pp ON pp.id=b.provider_id AND pp.user_id=$1
-       ORDER BY b.created_at DESC`, [sub]));
+      `${BOOKING_SELECT} WHERE b.provider_id=$1 ORDER BY b.created_at DESC`, [sub]));
   } else {
     ({ rows } = await pool.query(`${BOOKING_SELECT} ORDER BY b.created_at DESC`));
   }
@@ -161,8 +161,7 @@ fastify.get('/v1/bookings', { preHandler: fastify.auth }, async (req) => {
 // Mirrors the bookings SELECT RLS policy (customer_id=uid OR provider.user_id=uid).
 async function loadBookingAuthorized(id, user) {
   const { rows: [b] } = await pool.query(
-    `${BOOKING_SELECT} LEFT JOIN providers bp ON bp.id=b.provider_id
-     WHERE b.id=$1 AND ($2='admin' OR b.customer_id=$3 OR bp.user_id=$3)`,
+    `${BOOKING_SELECT} WHERE b.id=$1 AND ($2='admin' OR b.customer_id=$3 OR b.provider_id=$3)`,
     [id, user.role, user.sub]);
   return b;
 }
@@ -188,6 +187,98 @@ fastify.patch('/v1/bookings/:id/status', { preHandler: fastify.auth }, async (re
   await pool.query('UPDATE bookings SET status=$1, updated_at=now() WHERE id=$2', [target, b.id]);
   return { booking: { ...b, status: target } };
 });
+
+// ---------- generic REST surface (web facade backend) ----------
+// The web build speaks to this through a supabase-js-compatible facade:
+// list/insert/update here enforce the role-scoped row policies; filters,
+// ordering and embeds are applied client-side by the facade.
+
+const REST_TABLES = new Set([
+  'users','categories','providers','services','service_images','service_options',
+  'provider_views','favorite_providers','reviews','saved_locations','availability',
+  'bookings','provider_checklist','provider_performance','provider_score',
+  'featured_requests','featured_payments','messages','notifications',
+]);
+
+// Row-scope SQL per table ($1 = requester id, $2 = role). Public-catalog
+// tables return all rows; owner-scoped tables restrict to the requester.
+const ROW_SCOPE = {
+  users:            'id=$1',
+  bookings:         '(customer_id=$1 OR provider_id=$1)',
+  messages:         '(sender_id=$1 OR receiver_id=$1)',
+  notifications:    'user_id=$1',
+  saved_locations:  'user_id=$1',
+  favorite_providers:'customer_id=$1',
+  reviews:          '(customer_id=$1 OR provider_id=$1 OR is_visible)',
+  provider_views:   '(provider_id=$1 OR user_id=$1)',
+  provider_checklist:'provider_id=$1',
+  provider_performance:'provider_id=$1',
+  provider_score:   'provider_id=$1',
+  featured_requests:'provider_id=$1',
+  featured_payments:'provider_id=$1',
+};
+
+fastify.get('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) => {
+  const { table } = req.params;
+  if (!REST_TABLES.has(table)) return reply.code(404).send({ error: 'unknown table' });
+  const scope = req.user.role === 'admin' ? 'true' : (ROW_SCOPE[table] || 'true');
+  try {
+    const { rows } = await pool.query(`SELECT * FROM "${table}" WHERE ${scope}`, [req.user.sub]);
+    return { rows };
+  } catch (e) {
+    req.log.warn({ table, err: e.message }, 'rest query failed');
+    return { rows: [] }; // empty relation over crash: unprovisioned feature renders empty
+  }
+});
+
+// Inserts: owner columns are force-set to the requester; catalog writes denied.
+const INSERT_OWNER_COL = { saved_locations: 'user_id', favorite_providers: 'customer_id',
+  provider_views: 'user_id', notifications: 'user_id', messages: 'sender_id', reviews: 'customer_id' };
+
+fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) => {
+  const { table } = req.params;
+  const body = req.body || {};
+  if (table === 'bookings') {
+    if (req.user.role !== 'customer') return reply.code(403).send({ error: 'customers only' });
+    const { rows: [b] } = await pool.query(
+      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price,status)
+       VALUES($1,$2,$3,$4,$5,$6,$7,COALESCE($8,'pending')) RETURNING *`,
+      [req.user.sub, body.provider_id, body.service_id || null, body.scheduled_at || null,
+       body.address || '', body.notes || '', body.price || null, body.status]);
+    return reply.code(201).send({ rows: [b] });
+  }
+  const col = INSERT_OWNER_COL[table];
+  if (!col) return reply.code(403).send({ error: 'writes not allowed' });
+  const entries = Object.entries(body).filter(([k]) => k !== 'id' && k !== col);
+  entries.push([col, req.user.sub]);
+  const cols = entries.map(([k]) => `"${k}"`).join(',');
+  const vals = entries.map(([, v]) => v);
+  const ph = entries.map((_, i) => `$${i + 1}`).join(',');
+  const { rows: [r] } = await pool.query(
+    `INSERT INTO "${table}"(${cols}) VALUES(${ph}) RETURNING *`, vals);
+  return reply.code(201).send({ rows: [r] });
+});
+
+// Updates: bookings status transitions only (same rules as the typed route).
+fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) => {
+  const { table } = req.params;
+  const { id, patch } = req.body || {};
+  if (table !== 'bookings' || !id) return reply.code(403).send({ error: 'updates not allowed' });
+  const target = patch.status;
+  const transitions = req.user.role === 'provider' ? PROVIDER_TRANSITIONS
+    : req.user.role === 'customer' ? CUSTOMER_TRANSITIONS : null;
+  if (!transitions || !transitions[target]) return reply.code(400).send({ error: 'unsupported transition' });
+  const b = await loadBookingAuthorized(id, req.user);
+  if (!b) return reply.code(404).send({ error: 'booking not found' });
+  if (!transitions[target].includes(b.status)) return reply.code(409).send({ error: `cannot move ${b.status} -> ${target}` });
+  const { rows: [r] } = await pool.query(
+    'UPDATE bookings SET status=$1, updated_at=now() WHERE id=$2 RETURNING *', [target, id]);
+  return { rows: [r] };
+});
+
+// RPC stubs: feature-level functions land in later slices; return empty
+// results so screens render defaults instead of crashing.
+fastify.post('/v1/rpc/:fn', { preHandler: fastify.auth }, async () => ({}));
 
 // ---------- boot ----------
 

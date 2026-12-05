@@ -33,12 +33,19 @@ CREATE TABLE IF NOT EXISTS categories (
   sort  int NOT NULL DEFAULT 0
 );
 
+-- providers.id IS the user's id (matches the hosted schema, where
+-- providers.id = auth.users.id and bookings.provider_id references it).
 CREATE TABLE IF NOT EXISTS providers (
-  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id       uuid NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  id            uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   business_name text NOT NULL DEFAULT '',
   status        text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','suspended','rejected')),
   bio           text NOT NULL DEFAULT '',
+  business_status text NOT NULL DEFAULT 'offline',
+  is_verified   boolean NOT NULL DEFAULT false,
+  is_featured   boolean NOT NULL DEFAULT false,
+  marketplace_status text NOT NULL DEFAULT 'listed',
+  rating        numeric(3,2) NOT NULL DEFAULT 0,
+  total_bookings int NOT NULL DEFAULT 0,
   created_at    timestamptz NOT NULL DEFAULT now()
 );
 
@@ -76,3 +83,49 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   name       text PRIMARY KEY,
   applied_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Compatibility stubs for relations queried by the app outside slice 1.
+-- Columns cover the filters/selects used in src/; all nullable except ids.
+CREATE TABLE IF NOT EXISTS service_images (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), service_id uuid, image_url text,
+  sort_order int DEFAULT 0, created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS service_options (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), service_id uuid, name text,
+  price numeric(10,2), is_active boolean DEFAULT true, sort_order int DEFAULT 0,
+  created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS provider_views (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), provider_id uuid, user_id uuid,
+  created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS favorite_providers (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), customer_id uuid, provider_id uuid,
+  created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS reviews (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), booking_id uuid, customer_id uuid,
+  provider_id uuid, rating int, title text, comment text, photo_urls text[],
+  is_visible boolean DEFAULT true, created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS saved_locations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, label text,
+  address text, latitude numeric, longitude numeric, is_primary boolean DEFAULT false,
+  created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS availability (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), provider_id uuid, day_of_week int,
+  start_time time, end_time time, is_available boolean DEFAULT true);
+CREATE TABLE IF NOT EXISTS provider_checklist (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), provider_id uuid, data jsonb DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS provider_performance (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), provider_id uuid, data jsonb DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS provider_score (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), provider_id uuid, data jsonb DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS featured_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), provider_id uuid, status text,
+  created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS featured_payments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), provider_id uuid, amount numeric(10,2),
+  paid_at timestamptz, created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS messages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), booking_id uuid, sender_id uuid,
+  receiver_id uuid, content text, image_url text, message_type text DEFAULT 'text',
+  is_read boolean DEFAULT false, created_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS notifications (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, type text, title text,
+  body text, data jsonb, is_read boolean DEFAULT false, created_at timestamptz DEFAULT now());

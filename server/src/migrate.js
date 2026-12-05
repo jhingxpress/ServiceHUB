@@ -39,10 +39,11 @@ async function seed() {
       [email, pw(pass), name, role]);
     ids[email] = u.id;
   }
+  const provId = ids['provider1@staging.servicehub.local']; // providers.id = user id
   const { rows: [prov] } = await pool.query(
-    `INSERT INTO providers(user_id,business_name,status,bio)
+    `INSERT INTO providers(id,business_name,status,bio)
      VALUES($1,'Staging Home Services Co','approved','Synthetic staging provider') RETURNING id`,
-    [ids['provider1@staging.servicehub.local']]);
+    [provId]);
   const { rows: cats } = await pool.query(
     `INSERT INTO categories(slug,name,sort) VALUES
        ('cleaning','Cleaning',1),('plumbing','Plumbing',2),('electrical','Electrical',3)
