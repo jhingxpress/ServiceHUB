@@ -27,8 +27,12 @@ jobs:
       IMAGE_WEB: ghcr.io/jhingxpress/servicehub-web
       IMAGE_API: ghcr.io/jhingxpress/servicehub-web
       API_TAG: api-sha-${{ github.sha }}
-      EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
-      EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
+      # Hosted-Supabase vars are intentionally NOT set for the web staging
+      # build: the facade path (EXPO_PUBLIC_API_BASE) replaces them and the
+      # exported bundle must not reference the hosted project. Mobile/EAS
+      # builds supply these values separately.
+      EXPO_PUBLIC_SUPABASE_URL: ""
+      EXPO_PUBLIC_SUPABASE_ANON_KEY: ""
       # reCAPTCHA v3 site key (browser-visible by design). Pulled from the
       # staging environment; empty string keeps the prior behavior
       # (execute() rejects at the captcha step). The matching SECRET key
