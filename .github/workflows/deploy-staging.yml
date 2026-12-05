@@ -25,7 +25,8 @@ jobs:
       # with packages:write pushes. The VPS receives the exact images via
       # docker save/load, so no registry credentials live on the host.
       IMAGE_WEB: ghcr.io/jhingxpress/servicehub-web
-      IMAGE_API: ghcr.io/jhingxpress/servicehub-api
+      IMAGE_API: ghcr.io/jhingxpress/servicehub-web
+      API_TAG: api-sha-${{ github.sha }}
       EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
       EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
       # reCAPTCHA v3 site key (browser-visible by design). Pulled from the
@@ -68,25 +69,27 @@ jobs:
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker build -f deploy/web/Dockerfile -t "$IMAGE_WEB:sha-$GITHUB_SHA" .
-          docker build -f deploy/api/Dockerfile -t "$IMAGE_API:sha-$GITHUB_SHA" .
+          docker build -f deploy/api/Dockerfile -t "$IMAGE_API:$API_TAG" .
           docker push "$IMAGE_WEB:sha-$GITHUB_SHA"
-          docker push "$IMAGE_API:sha-$GITHUB_SHA"
+          docker push "$IMAGE_API:$API_TAG"
           docker inspect --format '{{.Id}}' "$IMAGE_WEB:sha-$GITHUB_SHA" | tee image-id-web.txt
-          docker inspect --format '{{.Id}}' "$IMAGE_API:sha-$GITHUB_SHA" | tee image-id-api.txt
+          docker inspect --format '{{.Id}}' "$IMAGE_API:$API_TAG" | tee image-id-api.txt
 
       - name: verify pushed digests
         run: |
           for name in web api; do
-            DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "ghcr.io/jhingxpress/servicehub-$name:sha-$GITHUB_SHA" | cut -d@ -f2)
-            docker pull "ghcr.io/jhingxpress/servicehub-$name@$DIGEST"
-            PULLED=$(docker inspect --format '{{.Id}}' "ghcr.io/jhingxpress/servicehub-$name@$DIGEST")
+            TAG="sha-$GITHUB_SHA"; [ "$name" = api ] && TAG="$API_TAG"
+            REF="ghcr.io/jhingxpress/servicehub-web:$TAG"
+            DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "$REF" | cut -d@ -f2)
+            docker pull "ghcr.io/jhingxpress/servicehub-web@$DIGEST"
+            PULLED=$(docker inspect --format '{{.Id}}' "ghcr.io/jhingxpress/servicehub-web@$DIGEST")
             [ "$PULLED" = "$(cat image-id-$name.txt)" ] || { echo "$name digest pulls different image"; exit 1; }
           done
 
       - name: package images for VPS transfer
         run: |
           docker save "$IMAGE_WEB:sha-$GITHUB_SHA" | gzip > "servicehub-web-$GITHUB_SHA.tar.gz"
-          docker save "$IMAGE_API:sha-$GITHUB_SHA" | gzip > "servicehub-api-$GITHUB_SHA.tar.gz"
+          docker save "$IMAGE_API:$API_TAG" | gzip > "servicehub-api-$GITHUB_SHA.tar.gz"
 
       - name: install SSH deploy identity (host-key pinned)
         env:
@@ -118,7 +121,7 @@ jobs:
           $SSH "gunzip -c /opt/servicehub/releases/servicehub-web-$GITHUB_SHA.tar.gz | sudo -n /usr/local/sbin/servicehub-deploy load"
           $SSH "gunzip -c /opt/servicehub/releases/servicehub-api-$GITHUB_SHA.tar.gz | sudo -n /usr/local/sbin/servicehub-deploy load"
           $SSH sudo -n /usr/local/sbin/servicehub-deploy activate \
-            "$GITHUB_SHA" "$IMAGE_WEB:sha-$GITHUB_SHA" "$IMAGE_API:sha-$GITHUB_SHA"
+            "$GITHUB_SHA" "$IMAGE_WEB:sha-$GITHUB_SHA" "$IMAGE_API:$API_TAG"
 
       - name: verify running images + health on VPS
         env:
