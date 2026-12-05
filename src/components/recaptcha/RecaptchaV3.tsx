@@ -67,6 +67,13 @@ export function RecaptchaProvider({ children }: { children: React.ReactNode }) {
 
   const execute = useCallback((action: RecaptchaAction): Promise<string> => {
     return new Promise((resolve, reject) => {
+      // Self-hosted backend (web preview): the API does not verify a
+      // captcha in this slice; return a staging bypass token. reCAPTCHA
+      // verification returns before any public listener is exposed.
+      if (process.env.EXPO_PUBLIC_API_BASE) {
+        resolve('selfhosted-staging');
+        return;
+      }
       if (!RECAPTCHA_SITE_KEY) {
         reject(new Error('EXPO_PUBLIC_RECAPTCHA_SITE_KEY is not configured'));
         return;
