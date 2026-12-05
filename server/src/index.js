@@ -245,10 +245,18 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
   if (table === 'bookings') {
     if (req.user.role !== 'customer') return reply.code(403).send({ error: 'customers only' });
     const { rows: [b] } = await pool.query(
-      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price,status)
-       VALUES($1,$2,$3,$4,$5,$6,$7,COALESCE($8,'pending')) RETURNING *`,
+      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,scheduled_date,
+         scheduled_time,address,location,latitude,longitude,booking_city,booking_province,
+         photo_urls,notes,total_amount,price,status)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,'pending'))
+       RETURNING *`,
       [req.user.sub, body.provider_id, body.service_id || null, body.scheduled_at || null,
-       body.address || '', body.notes || '', body.price || null, body.status]);
+       body.scheduled_date || null, body.scheduled_time || null,
+       body.address || body.location || '', body.location || null,
+       body.latitude || null, body.longitude || null,
+       body.booking_city || null, body.booking_province || null,
+       body.photo_urls || null, body.notes || '', body.total_amount || null,
+       body.price || body.total_amount || null, body.status]);
     return reply.code(201).send({ rows: [b] });
   }
   const col = INSERT_OWNER_COL[table];

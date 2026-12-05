@@ -83,8 +83,17 @@ CREATE TABLE IF NOT EXISTS bookings (
   status       text NOT NULL DEFAULT 'pending'
                CHECK (status IN ('pending','accepted','declined','in_progress','completed','cancelled')),
   scheduled_at timestamptz,
+  scheduled_date date,
+  scheduled_time time,
   address      text NOT NULL DEFAULT '',
+  location     text,
+  latitude     numeric,
+  longitude    numeric,
+  booking_city text,
+  booking_province text,
+  photo_urls   text[],
   notes        text NOT NULL DEFAULT '',
+  total_amount numeric(10,2),
   price        numeric(10,2),
   created_at   timestamptz NOT NULL DEFAULT now(),
   updated_at   timestamptz NOT NULL DEFAULT now()
