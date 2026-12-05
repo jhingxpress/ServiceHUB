@@ -18,7 +18,9 @@ services:
       # Read-only; renewal deploy-hook reloads this container's nginx.
       - /etc/letsencrypt/live/servicehub-ip:/etc/letsencrypt/live/servicehub-ip:ro
       - /etc/letsencrypt/archive/servicehub-ip:/etc/letsencrypt/archive/servicehub-ip:ro
-      - /opt/servicehub/htpasswd:/etc/nginx/servicehub.htpasswd:ro
+      # Directory mount (not the file): password rotations rewrite the file
+      # in place without needing a container recreate.
+      - /opt/servicehub/nginx-auth:/etc/nginx/servicehub-auth:ro
     networks: [servicehub]
     deploy:
       resources:
