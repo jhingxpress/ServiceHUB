@@ -133,7 +133,7 @@ const BOOKING_SELECT = `
 
 fastify.post('/v1/bookings', { preHandler: fastify.auth }, async (req, reply) => {
   if (req.user.role !== 'customer') return reply.code(403).send({ error: 'customers only' });
-  const { service_id, scheduled_at, address, notes } = req.body || {};
+  const { service_id, scheduled_at, address, notes, client_key } = req.body || {};
   const { rows: [svc] } = await pool.query(
     'SELECT id, provider_id, price FROM services WHERE id=$1 AND is_active', [service_id]);
   if (!svc) return reply.code(404).send({ error: 'service not found' });
@@ -142,9 +142,23 @@ fastify.post('/v1/bookings', { preHandler: fastify.auth }, async (req, reply) =>
   try {
     await client.query('BEGIN');
     const { rows: [b] } = await client.query(
-      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price)
-       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-      [req.user.sub, svc.provider_id, service_id, scheduled_at || null, address || '', notes || '', svc.price]);
+      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price,client_key)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (client_key) WHERE client_key IS NOT NULL DO NOTHING
+       RETURNING id`,
+      [req.user.sub, svc.provider_id, service_id, scheduled_at || null, address || '', notes || '', svc.price,
+       client_key || null]);
+    if (!b) {
+      // Idempotent replay: the first request committed; the client's
+      // response was lost. Return the same booking, insert nothing.
+      const { rows: [existing] } = await client.query(
+        'SELECT id FROM bookings WHERE client_key=$1 AND customer_id=$2',
+        [client_key, req.user.sub]);
+      await client.query('COMMIT');
+      if (!existing) return reply.code(409).send({ error: 'client_key already in use' });
+      const { rows: [full] } = await pool.query(`${BOOKING_SELECT} WHERE b.id=$1`, [existing.id]);
+      return reply.code(200).send({ booking: full });
+    }
     bookingId = b.id;
     // Same-transaction notification to the assigned provider: a retried
     // request rolls back with the insert, never duplicates.

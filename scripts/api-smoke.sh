@@ -106,5 +106,30 @@ P "logout revokes"
 curl -s -X POST $B/v1/auth/logout -H 'content-type: application/json' -d "{\"refresh_token\":\"$NRT\"}" >/dev/null
 ck "refresh after logout -> 401" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/auth/refresh -H 'content-type: application/json' -d "{\"refresh_token\":\"$NRT\"}")" 401
 
+P "booking idempotency (lost response + concurrent retry)"
+KEY="smoke-idem-$(date +%s)-$RANDOM"
+IDEM_BODY="{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-18T10:00:00Z\",\"address\":\"4 Idem St\",\"client_key\":\"$KEY\"}"
+IR1=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IDEM_BODY")
+ID1=$(echo "$IR1" | J "['booking']['id']")
+ck "keyed booking created" "$([ -n "$ID1" ] && [ "$ID1" != None ] && echo yes)" yes
+# Retry after discarding the first response must return the same booking.
+IR2=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IDEM_BODY")
+ID2=$(echo "$IR2" | J "['booking']['id']")
+ck "retry returns same booking id" "$ID2" "$ID1"
+# Concurrent submissions with the same key: both must return that booking.
+curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IDEM_BODY" > /tmp/idem1.json &
+curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IDEM_BODY" > /tmp/idem2.json &
+wait
+C1R=$(J "['booking']['id']" < /tmp/idem1.json); C2R=$(J "['booking']['id']" < /tmp/idem2.json)
+ck "concurrent A returns same id" "$C1R" "$ID1"
+ck "concurrent B returns same id" "$C2R" "$ID1"
+ck "exactly one booking for key" "$(curl -s $B/v1/bookings -H "Authorization: Bearer $AT1" | grep -o '4 Idem St' | wc -l)" 1
+ck "exactly one provider notification" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$ID1' and n['type']=='booking_created'))")" 1
+# A new, intentional booking (different key, and none) still creates rows.
+NB1=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-19T10:00:00Z\",\"address\":\"5 New St\",\"client_key\":\"$KEY-b\"}")
+ck "new keyed booking distinct" "$(echo "$NB1" | J "['booking']['id'] != '$ID1'")" True
+NB2=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-19T11:00:00Z\",\"address\":\"6 New St\"}")
+ck "unkeyed booking still works" "$(echo "$NB2" | J "['booking']['status']")" pending
+
 echo "=== RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
