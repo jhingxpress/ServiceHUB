@@ -329,7 +329,7 @@
               (rows.map(function (b) {
                 var canCancel = ['pending', 'accepted', 'on_the_way', 'arrived'].indexOf(b.status) >= 0;
                 return '<div class="row"><div class="top"><div class="t">' + esc(b.service_title || 'Booking') + '</div>' +
-                  '<span class="pill ' + esc(b.status) + '">' + esc(b.status || '').replace('_', ' ') + '</span></div>' +
+                  '<span class="pill ' + esc(b.status) + '">' + esc(b.status || '').replace(/_/g, ' ') + '</span></div>' +
                   '<div class="d">' + esc(b.provider_name || '') + ' · ' + esc((b.scheduled_at || b.created_at || '').slice(0, 16).replace('T', ' ')) +
                   ' · ' + peso(b.price) + (b.address ? ' · ' + esc(b.address) : '') + '</div>' +
                   (canCancel ? '<button class="btn ghost sm cancel" data-c="' + b.id + '">Cancel booking</button>' : '') + '</div>';
@@ -370,7 +370,7 @@
                     '" data-b="' + b.id + '" data-t="' + a[0] + '">' + a[1] + '</button>';
                 }).join(' ');
                 return '<div class="row"><div class="top"><div class="t">' + esc(b.service_title || 'Booking') + '</div>' +
-                  '<span class="pill ' + esc(b.status) + '">' + esc((b.status || '').replace('_', ' ')) + '</span></div>' +
+                  '<span class="pill ' + esc(b.status) + '">' + esc((b.status || '').replace(/_/g, ' ')) + '</span></div>' +
                   '<div class="d">' + esc(b.customer_name || '') + ' · ' +
                   esc((b.scheduled_at || b.created_at || '').slice(0, 16).replace('T', ' ')) +
                   ' · ' + peso(b.price) + (b.address ? ' · ' + esc(b.address) : '') +
