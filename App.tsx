@@ -1,6 +1,6 @@
 import 'react-native-url-polyfill/auto';
 import { Platform } from 'react-native';
-import React, { useEffect, useRef, useCallback } from 'react';
+import React, { useEffect, useRef, useCallback, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import { NavigationContainer, NavigationState } from '@react-navigation/native';
@@ -180,6 +180,17 @@ export default function App() {
     Poppins_600SemiBold,
     Poppins_700Bold,
   });
+  // expo-font's web loader races slow font downloads: its internal
+  // timeout can expire before the .ttf files arrive on slow links,
+  // leaving fontsLoaded stuck and the app hidden behind the splash.
+  // Web renders without gating — text falls back to system fonts until
+  // Poppins lands; native keeps the splash-gated wait with a 4s bound.
+  const [fontWaitExpired, setFontWaitExpired] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setFontWaitExpired(true), 4000);
+    return () => clearTimeout(t);
+  }, []);
+  const fontsReady = Platform.OS === 'web' ? true : fontsLoaded || fontWaitExpired;
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const handleNavigationReady = useCallback(() => {
     const initialRoute = navigationRef.current?.getCurrentRoute();
@@ -573,12 +584,12 @@ export default function App() {
 
   // Hide native splash once fonts are ready (auth state is handled inside RootNavigator)
   useEffect(() => {
-    if (fontsLoaded) {
+    if (fontsReady) {
       SplashScreen.hideAsync().catch(() => {});
     }
-  }, [fontsLoaded]);
+  }, [fontsReady]);
 
-  if (!fontsLoaded) {
+  if (!fontsReady) {
     // Lightweight loading state while startup is pending. On native the
     // splash screen covers this; on web it's the first paint after the
     // entry bundle executes.
