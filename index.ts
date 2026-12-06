@@ -1,4 +1,4 @@
-import 'react-native-url-polyfill/auto';
+import './src/lib/urlPolyfill';
 // Registers Metro's async-require runtime (chunk fetch/eval) so
 // React.lazy(() => import(...)) splits resolve on the web export.
 // expo-router wires this itself; this app registers it manually.

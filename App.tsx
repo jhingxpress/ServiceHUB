@@ -1,4 +1,4 @@
-import 'react-native-url-polyfill/auto';
+import './src/lib/urlPolyfill';
 import { Platform } from 'react-native';
 import React, { useEffect, useRef, useCallback, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
@@ -51,12 +51,9 @@ import { useAnnouncementModal } from './src/hooks/useAnnouncementModal';
 import EmailVerificationBanner from './src/components/auth/EmailVerificationBanner';
 import { RecaptchaProvider } from './src/components/recaptcha/RecaptchaV3';
 import { COLORS } from './src/constants/theme';
-import {
-  setupNotificationChannels,
-  addForegroundListener,
-  addTapListener,
-  getLastNotificationResponse,
-} from './src/services/notificationService';
+// notificationService (expo-notifications/expo-device) is native-only; it
+// is loaded via import() inside the effects below so it stays out of the
+// web entry chunk.
 import { navigationRef } from './src/navigation/navigationRef';
 import { supabase } from './src/lib/supabase';
 import { diag } from './src/lib/diag';
@@ -236,39 +233,51 @@ export default function App() {
 
   // 3. Setup Android notification channels on launch (APK requirement)
   useEffect(() => {
-    setupNotificationChannels();
+    if (Platform.OS === 'web') return;
+    import('./src/services/notificationService').then((m) => m.setupNotificationChannels());
   }, []);
 
   // 4. Foreground notification listener
   useEffect(() => {
-    const unsubscribe = addForegroundListener((notification) => {
-      // Foreground alerts are handled by setNotificationHandler;
-      // this listener can be used for analytics or custom in-app UI.
-      const data = notification.request.content.data as Record<string, unknown> | undefined;
-      diag('[Notifications] Foreground received:', data?.type ?? 'unknown');
+    if (Platform.OS === 'web') return;
+    let unsubscribe: (() => void) | undefined;
+    import('./src/services/notificationService').then((m) => {
+      unsubscribe = m.addForegroundListener((notification) => {
+        // Foreground alerts are handled by setNotificationHandler;
+        // this listener can be used for analytics or custom in-app UI.
+        const data = notification.request.content.data as Record<string, unknown> | undefined;
+        diag('[Notifications] Foreground received:', data?.type ?? 'unknown');
+      });
     });
-    return unsubscribe;
+    return () => unsubscribe?.();
   }, []);
 
   // 5. Notification tap / response listener (foreground + background)
   useEffect(() => {
-    const unsubscribe = addTapListener((response) => {
-      const data = response.notification.request.content.data as Record<string, unknown> | undefined;
-      if (!data) return;
-      handleNotificationTap(data);
+    if (Platform.OS === 'web') return;
+    let unsubscribe: (() => void) | undefined;
+    import('./src/services/notificationService').then((m) => {
+      unsubscribe = m.addTapListener((response) => {
+        const data = response.notification.request.content.data as Record<string, unknown> | undefined;
+        if (!data) return;
+        handleNotificationTap(data);
+      });
     });
-    return unsubscribe;
+    return () => unsubscribe?.();
   }, []);
 
   // 6. Cold-start notification deep-link check
   useEffect(() => {
-    getLastNotificationResponse().then((response) => {
-      if (response) {
-        const data = response.notification.request.content.data as Record<string, unknown> | undefined;
-        if (data) {
-          handleNotificationTap(data);
+    if (Platform.OS === 'web') return;
+    import('./src/services/notificationService').then((m) => {
+      m.getLastNotificationResponse().then((response) => {
+        if (response) {
+          const data = response.notification.request.content.data as Record<string, unknown> | undefined;
+          if (data) {
+            handleNotificationTap(data);
+          }
         }
-      }
+      });
     });
   }, []);
 

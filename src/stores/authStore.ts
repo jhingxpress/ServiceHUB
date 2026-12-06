@@ -1,10 +1,17 @@
 import { create } from 'zustand';
-import { Alert } from 'react-native';
-import * as WebBrowser from 'expo-web-browser';
-import { makeRedirectUri } from 'expo-auth-session';
+import { Alert, Platform } from 'react-native';
 import { supabase } from '../lib/supabase';
 import { User, Provider } from '../types';
-import { registerPushToken, removePushToken } from '../services/notificationService';
+// expo-notifications/expo-device are native-only; keeping them behind
+// import() leaves them out of the web entry chunk entirely.
+const registerPushToken = (userId: string): Promise<any> =>
+  Platform.OS === 'web'
+    ? Promise.resolve()
+    : import('../services/notificationService').then((m) => m.registerPushToken(userId));
+const removePushToken = (userId: string): Promise<any> =>
+  Platform.OS === 'web'
+    ? Promise.resolve()
+    : import('../services/notificationService').then((m) => m.removePushToken(userId));
 import { checkLoginAllowed, logLoginAttempt, checkUserStatus } from '../services/securityService';
 import { useNotificationStore } from './notificationStore';
 import { BETA_MODE } from '../config/featureFlags';
@@ -754,6 +761,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       debugLogger.log('signInWithGoogle_start', {});
       diag('[TRACE][google] start');
+      // OAuth helpers load on demand — Google sign-in is not on the
+      // first-screen path (and expo-web-browser is native-focused).
+      const [{ makeRedirectUri }, WebBrowser] = await Promise.all([
+        import('expo-auth-session'),
+        import('expo-web-browser'),
+      ]);
       // Use explicit redirect URI with path for OAuth callback
       const redirectTo = makeRedirectUri({
         scheme: 'com.servicehub.app',

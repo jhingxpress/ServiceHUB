@@ -14,6 +14,10 @@ const webShims = {
     __dirname,
     'src/shims/react-native-webview.web.tsx'
   ),
+  'react-native-reanimated': path.resolve(
+    __dirname,
+    'src/shims/react-native-reanimated.web.js'
+  ),
 };
 
 const defaultResolveRequest = config.resolver.resolveRequest;
