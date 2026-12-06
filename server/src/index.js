@@ -137,11 +137,28 @@ fastify.post('/v1/bookings', { preHandler: fastify.auth }, async (req, reply) =>
   const { rows: [svc] } = await pool.query(
     'SELECT id, provider_id, price FROM services WHERE id=$1 AND is_active', [service_id]);
   if (!svc) return reply.code(404).send({ error: 'service not found' });
-  const { rows: [b] } = await pool.query(
-    `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price)
-     VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-    [req.user.sub, svc.provider_id, service_id, scheduled_at || null, address || '', notes || '', svc.price]);
-  const { rows: [full] } = await pool.query(`${BOOKING_SELECT} WHERE b.id=$1`, [b.id]);
+  const client = await pool.connect();
+  let bookingId;
+  try {
+    await client.query('BEGIN');
+    const { rows: [b] } = await client.query(
+      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price)
+       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+      [req.user.sub, svc.provider_id, service_id, scheduled_at || null, address || '', notes || '', svc.price]);
+    bookingId = b.id;
+    // Same-transaction notification to the assigned provider: a retried
+    // request rolls back with the insert, never duplicates.
+    await client.query(
+      `INSERT INTO notifications(user_id,booking_id,type,title,body)
+       VALUES($1,$2,'booking_created',$3,$4)`,
+      [svc.provider_id, b.id, 'New booking request',
+       `${req.user.name || 'A customer'} booked a service for ${scheduled_at || 'an unscheduled time'}`]);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally { client.release(); }
+  const { rows: [full] } = await pool.query(`${BOOKING_SELECT} WHERE b.id=$1`, [bookingId]);
   return reply.code(201).send({ booking: full });
 });
 
@@ -194,8 +211,55 @@ fastify.patch('/v1/bookings/:id/status', { preHandler: fastify.auth }, async (re
   if (!b) return reply.code(404).send({ error: 'booking not found' });
   if (!transitions[target].includes(b.status))
     return reply.code(409).send({ error: `cannot move ${b.status} -> ${target}` });
-  await pool.query('UPDATE bookings SET status=$1, updated_at=now() WHERE id=$2', [target, b.id]);
+  // Status change + recipient notification in one transaction: rejected
+  // transitions and retries can never emit a misleading or duplicate notice.
+  const recipient = req.user.role === 'provider' ? b.customer_id : b.provider_id;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('UPDATE bookings SET status=$1, updated_at=now() WHERE id=$2', [target, b.id]);
+    await client.query(
+      `INSERT INTO notifications(user_id,booking_id,type,title,body)
+       VALUES($1,$2,'booking_status',$3,$4)`,
+      [recipient, b.id, `Booking ${target.replace(/_/g, ' ')}`,
+       `${b.service_title || 'Booking'} moved to ${target.replace(/_/g, ' ')}`]);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally { client.release(); }
   return { booking: { ...b, status: target } };
+});
+
+// ---------- notifications (recipient-scoped) ----------
+fastify.get('/v1/notifications', { preHandler: fastify.auth }, async (req) => {
+  const { rows } = await pool.query(
+    `SELECT id, booking_id, type, title, body, read_at, created_at
+       FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 50`,
+    [req.user.sub]);
+  const { rows: [u] } = await pool.query(
+    'SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND read_at IS NULL',
+    [req.user.sub]);
+  return { notifications: rows, unread: u.n };
+});
+
+fastify.post('/v1/notifications/read', { preHandler: fastify.auth }, async (req, reply) => {
+  const { ids, all } = req.body || {};
+  if (all === true) {
+    await pool.query(
+      'UPDATE notifications SET read_at=now() WHERE user_id=$1 AND read_at IS NULL',
+      [req.user.sub]);
+  } else if (Array.isArray(ids) && ids.length) {
+    await pool.query(
+      'UPDATE notifications SET read_at=now() WHERE user_id=$1 AND id=ANY($2::uuid[]) AND read_at IS NULL',
+      [req.user.sub, ids]);
+  } else {
+    return reply.code(400).send({ error: 'ids or all:true required' });
+  }
+  const { rows: [u] } = await pool.query(
+    'SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND read_at IS NULL',
+    [req.user.sub]);
+  return { unread: u.n };
 });
 
 // ---------- generic REST surface (web facade backend) ----------

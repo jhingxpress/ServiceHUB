@@ -60,6 +60,8 @@
       .center { text-align: center; padding: 30px 0; color: #64748b; }
       .spin { width: 26px; height: 26px; margin: 0 auto 10px; border: 3px solid #e2e8f0; border-top-color: #E31C3D; border-radius: 50%; animation: s .8s linear infinite; }
       @keyframes s { to { transform: rotate(360deg); } }
+      #unread:empty { display: none; }
+      #unread { font-size: 10px; background: #fff; color: #E31C3D; border-radius: 9px; padding: 1px 5px; margin-left: 3px; font-weight: 700; }
       .hidden { display: none !important; }
       .big { font-size: 40px; text-align: center; }
       .locbtns { display: flex; gap: 8px; }
@@ -70,6 +72,7 @@
     <div class="bar">
       <b>TAGA</b>
       <a href="#/bookings" id="navbook">Bookings</a>
+      <a href="#/notifications" id="navbell">🔔<span id="unread"></span></a>
       <button id="out">Sign out</button>
     </div>
     <div class="wrap" id="app"></div>
@@ -318,34 +321,32 @@
           document.getElementById('vb').onclick = function () { location.hash = '#/bookings'; };
         }
 
+        function renderBookings(rows) {
+          render(
+            '<a href="#/" style="color:#E31C3D;font-size:13px">‹ Home</a>' +
+            '<h1 style="margin-top:8px">My Bookings</h1>' +
+            '<div class="sub">' + rows.length + ' booking' + (rows.length === 1 ? '' : 's') + ' · live' + '</div>' +
+            (rows.map(function (b) {
+              var canCancel = ['pending', 'accepted', 'on_the_way', 'arrived'].indexOf(b.status) >= 0;
+              return '<div class="row"><div class="top"><div class="t">' + esc(b.service_title || 'Booking') + '</div>' +
+                '<span class="pill ' + esc(b.status) + '">' + esc(b.status || '').replace(/_/g, ' ') + '</span></div>' +
+                '<div class="d">' + esc(b.provider_name || '') + ' · ' + esc((b.scheduled_at || b.created_at || '').slice(0, 16).replace('T', ' ')) +
+                ' · ' + peso(b.price) + (b.address ? ' · ' + esc(b.address) : '') + '</div>' +
+                (canCancel ? '<button class="btn ghost sm cancel" data-c="' + b.id + '">Cancel booking</button>' : '') + '</div>';
+            }).join('') || '<div class="center">No bookings yet — pick a service from the home page.</div>')
+          );
+          app.querySelectorAll('[data-c]').forEach(function (el) {
+            el.onclick = function () {
+              if (!confirm('Cancel this booking?')) return;
+              el.disabled = true;
+              apiFetch('/bookings/' + el.dataset.c + '/status', { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) })
+                .then(function (r) { if (r.status !== 200) alert(r.body.error || 'Cancel failed'); poll.cached = null; kickPoll(); })
+                .catch(function () { alert('Network error — try again.'); el.disabled = false; });
+            };
+          });
+        }
         function vBookings() {
-          spinner();
-          apiFetch('/bookings').then(function (r) {
-            var rows = r.body.bookings || [];
-            render(
-              '<a href="#/" style="color:#E31C3D;font-size:13px">‹ Home</a>' +
-              '<h1 style="margin-top:8px">My Bookings</h1>' +
-              '<div class="sub">' + rows.length + ' booking' + (rows.length === 1 ? '' : 's') + ' · <a href="javascript:void 0" id="rf" style="color:#E31C3D">refresh</a></div>' +
-              (rows.map(function (b) {
-                var canCancel = ['pending', 'accepted', 'on_the_way', 'arrived'].indexOf(b.status) >= 0;
-                return '<div class="row"><div class="top"><div class="t">' + esc(b.service_title || 'Booking') + '</div>' +
-                  '<span class="pill ' + esc(b.status) + '">' + esc(b.status || '').replace(/_/g, ' ') + '</span></div>' +
-                  '<div class="d">' + esc(b.provider_name || '') + ' · ' + esc((b.scheduled_at || b.created_at || '').slice(0, 16).replace('T', ' ')) +
-                  ' · ' + peso(b.price) + (b.address ? ' · ' + esc(b.address) : '') + '</div>' +
-                  (canCancel ? '<button class="btn ghost sm cancel" data-c="' + b.id + '">Cancel booking</button>' : '') + '</div>';
-              }).join('') || '<div class="center">No bookings yet — pick a service from the home page.</div>')
-            );
-            document.getElementById('rf').onclick = vBookings;
-            app.querySelectorAll('[data-c]').forEach(function (el) {
-              el.onclick = function () {
-                if (!confirm('Cancel this booking?')) return;
-                el.disabled = true;
-                apiFetch('/bookings/' + el.dataset.c + '/status', { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) })
-                  .then(function (r) { if (r.status !== 200) alert(r.body.error || 'Cancel failed'); vBookings(); })
-                  .catch(function () { alert('Network error — try again.'); el.disabled = false; });
-              };
-            });
-          }).catch(function () { fail('Could not load bookings.', vBookings); });
+          spinner(); poll.render = renderBookings; poll.cached = null; poll.failOnce = vBookings; kickPoll();
         }
 
         // ---------- provider view (same PATCH /bookings/:id/status contract) ----------
@@ -356,15 +357,12 @@
           arrived: [['in_progress', 'Start service']],
           in_progress: [['completed', 'Complete job']]
         };
-        function vJobs() {
-          spinner();
-          apiFetch('/bookings').then(function (r) {
-            var rows = r.body.bookings || [];
-            render(
-              '<h1>Assigned jobs</h1>' +
-              '<div class="sub">provider · ' + esc(user.full_name || user.email || '') + ' · ' + rows.length +
-              ' job' + (rows.length === 1 ? '' : 's') + ' · <a href="javascript:void 0" id="rf" style="color:#E31C3D">refresh</a></div>' +
-              (rows.map(function (b) {
+        function renderJobs(rows) {
+          render(
+            '<h1>Assigned jobs</h1>' +
+            '<div class="sub">provider · ' + esc(user.full_name || user.email || '') + ' · ' + rows.length +
+            ' job' + (rows.length === 1 ? '' : 's') + ' · live</div>' +
+            (rows.map(function (b) {
                 var acts = (P_ACTIONS[b.status] || []).map(function (a) {
                   return '<button class="btn sm act' + (a[0] === 'rejected' ? ' ghost' : '') +
                     '" data-b="' + b.id + '" data-t="' + a[0] + '">' + a[1] + '</button>';
@@ -377,34 +375,91 @@
                   (b.notes ? ' · ' + esc(b.notes) : '') + '</div>' +
                   (acts ? '<div class="locbtns" style="margin-top:8px">' + acts + '</div>' : '') + '</div>';
               }).join('') || '<div class="center">No assigned bookings.</div>')
-            );
-            document.getElementById('rf').onclick = vJobs;
-            app.querySelectorAll('.act').forEach(function (el) {
-              el.onclick = function () {
-                var t = el.dataset.t, label = el.textContent;
-                var prompt = t === 'rejected'
-                  ? 'Reject this booking? The customer will see it declined.'
-                  : t === 'accepted' ? 'Accept this booking?' : label + ' — update this booking?';
-                if (!confirm(prompt)) return;
-                el.disabled = true;
-                apiFetch('/bookings/' + el.dataset.b + '/status', {
-                  method: 'PATCH', body: JSON.stringify({ status: t })
-                }).then(function (r) {
-                  if (r.status !== 200) alert(r.body.error || 'Update failed (' + r.status + ')');
-                  vJobs();
-                }).catch(function () { alert('Network error — try again.'); el.disabled = false; });
-              };
-            });
-          }).catch(function () { fail('Could not load jobs.', vJobs); });
+          );
+          app.querySelectorAll('.act').forEach(function (el) {
+            el.onclick = function () {
+              var t = el.dataset.t, label = el.textContent;
+              var prompt = t === 'rejected'
+                ? 'Reject this booking? The customer will see it declined.'
+                : t === 'accepted' ? 'Accept this booking?' : label + ' — update this booking?';
+              if (!confirm(prompt)) return;
+              el.disabled = true;
+              apiFetch('/bookings/' + el.dataset.b + '/status', {
+                method: 'PATCH', body: JSON.stringify({ status: t })
+              }).then(function (r) {
+                if (r.status !== 200) alert(r.body.error || 'Update failed (' + r.status + ')');
+                poll.cached = null; kickPoll();
+              }).catch(function () { alert('Network error — try again.'); el.disabled = false; });
+            };
+          });
         }
+        function vJobs() {
+          spinner(); poll.render = renderJobs; poll.cached = null; poll.failOnce = vJobs; kickPoll();
+        }
+
+        // ---------- notifications view ----------
+        function vNotifs() {
+          spinner(); poll.render = null;
+          apiFetch('/notifications').then(function (r) {
+            var rows = r.body.notifications || [];
+            render(
+              '<a href="#/" style="color:#E31C3D;font-size:13px">‹ Home</a>' +
+              '<h1 style="margin-top:8px">Notifications</h1>' +
+              '<div class="sub">' + (r.body.unread || 0) + ' unread · marked read on open</div>' +
+              (rows.map(function (n) {
+                return '<div class="row"><div class="top"><div class="t">' + esc(n.title) + '</div>' +
+                  (n.read_at ? '' : '<span class="pill pending">new</span>') + '</div>' +
+                  '<div class="d">' + esc(n.body || '') + ' · ' +
+                  esc((n.created_at || '').slice(0, 16).replace('T', ' ')) + '</div></div>';
+              }).join('') || '<div class="center">No notifications.</div>')
+            );
+            apiFetch('/notifications/read', { method: 'POST', body: JSON.stringify({ all: true }) })
+              .then(function (r2) { setUnread((r2.body || {}).unread || 0); }).catch(function () {});
+          }).catch(function () { fail('Could not load notifications.', vNotifs); });
+        }
+
+        // ---------- polling (visible-only, backoff on errors) ----------
+        var poll = { t: null, d: 12000, render: null, cached: null, failOnce: null, hasData: false };
+        function setUnread(n) {
+          var el = document.getElementById('unread');
+          if (el) el.textContent = n > 0 ? String(n) : '';
+        }
+        function pollTick() {
+          poll.t = null;
+          if (document.visibilityState !== 'visible') { poll.t = setTimeout(pollTick, 5000); return; }
+          var p = apiFetch('/notifications').then(function (r) { setUnread(r.body.unread || 0); });
+          if (poll.render) {
+            p = p.then(function () { return apiFetch('/bookings'); }).then(function (rb) {
+              var rows = rb.body.bookings || [];
+              var j = JSON.stringify(rows);
+              if (j !== poll.cached) { poll.cached = j; poll.render(rows); }
+              poll.hasData = true;
+            });
+          }
+          p.then(function () { poll.d = 12000; })
+            .catch(function () {
+              poll.d = Math.min(poll.d * 2, 60000);
+              if (!poll.hasData && poll.failOnce) { var f = poll.failOnce; poll.failOnce = null; fail('Could not load. Check your connection.', f); }
+            })
+            .then(function () { poll.t = setTimeout(pollTick, poll.d); });
+        }
+        function kickPoll() {
+          if (poll.t) clearTimeout(poll.t);
+          pollTick();
+        }
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible') kickPoll();
+        });
 
         // ---------- router ----------
         function route() {
+          poll.render = null; poll.cached = null; poll.hasData = false;
           var h = location.hash || '#/';
           var m;
           if (isProvider && (h === '#/' || h === '' || h.indexOf('#/?cat=') === 0)) { if (h !== '#/jobs') { location.hash = '#/jobs'; return; } }
           if (h === '#/' || h.indexOf('#/?cat=') === 0) vHome(h.indexOf('cat=') > 0 ? h.split('cat=')[1] : null);
           else if (h === '#/jobs') vJobs();
+          else if (h === '#/notifications') vNotifs();
           else if ((m = h.match(/^#\/provider\/(.+)/))) vProvider(m[1]);
           else if ((m = h.match(/^#\/book\/(.+)/))) vBook(m[1]);
           else if (h === '#/done') vDone();
@@ -429,6 +484,7 @@
           // hash router picks it up; no-op beyond default
         });
         route();
+        kickPoll(); // badge + view poll start immediately
       })();
     </script>
   </body>
