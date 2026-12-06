@@ -52,11 +52,7 @@ function emit(event: string) {
 
 async function api(path: string, opts: any = {}, useAuth = true): Promise<any> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  // The staging HTTPS listener gates on Basic auth in the same Authorization
-  // header: an explicit Bearer here would override the browser's cached Basic
-  // credential and get 401'd by nginx. The app token rides X-SH-Auth instead;
-  // the API accepts either header.
-  if (useAuth && session?.access_token) headers['X-SH-Auth'] = `Bearer ${session.access_token}`;
+  if (useAuth && session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
   const res = await fetch(API_BASE + path, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
   const body = await res.json().catch(() => ({}));
   return { status: res.status, body };

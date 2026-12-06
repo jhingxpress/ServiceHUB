@@ -32,10 +32,8 @@ async function issueRefresh(userId) {
 const publicUser = (u) => ({ id: u.id, email: u.email, full_name: u.full_name, role: u.role });
 
 // Bearer-auth decorator: attaches req.user = {sub, role, name}.
-// X-SH-Auth is preferred: the staging HTTPS listener occupies Authorization
-// with HTTP Basic credentials, so the web facade sends its JWT there.
 fastify.decorate('auth', async (req, reply) => {
-  const h = req.headers['x-sh-auth'] || req.headers.authorization || '';
+  const h = req.headers.authorization || '';
   const token = h.startsWith('Bearer ') ? h.slice(7) : null;
   try {
     req.user = jwt.verify(token, JWT_SECRET);
