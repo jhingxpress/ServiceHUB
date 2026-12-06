@@ -234,11 +234,11 @@ fastify.patch('/v1/bookings/:id/status', { preHandler: fastify.auth }, async (re
 // ---------- notifications (recipient-scoped) ----------
 fastify.get('/v1/notifications', { preHandler: fastify.auth }, async (req) => {
   const { rows } = await pool.query(
-    `SELECT id, booking_id, type, title, body, read_at, created_at
+    `SELECT id, booking_id, type, title, body, is_read, created_at
        FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 50`,
     [req.user.sub]);
   const { rows: [u] } = await pool.query(
-    'SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND read_at IS NULL',
+    'SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND is_read = false',
     [req.user.sub]);
   return { notifications: rows, unread: u.n };
 });
@@ -247,17 +247,17 @@ fastify.post('/v1/notifications/read', { preHandler: fastify.auth }, async (req,
   const { ids, all } = req.body || {};
   if (all === true) {
     await pool.query(
-      'UPDATE notifications SET read_at=now() WHERE user_id=$1 AND read_at IS NULL',
+      'UPDATE notifications SET is_read=true WHERE user_id=$1 AND is_read = false',
       [req.user.sub]);
   } else if (Array.isArray(ids) && ids.length) {
     await pool.query(
-      'UPDATE notifications SET read_at=now() WHERE user_id=$1 AND id=ANY($2::uuid[]) AND read_at IS NULL',
+      'UPDATE notifications SET is_read=true WHERE user_id=$1 AND id=ANY($2::uuid[]) AND is_read = false',
       [req.user.sub, ids]);
   } else {
     return reply.code(400).send({ error: 'ids or all:true required' });
   }
   const { rows: [u] } = await pool.query(
-    'SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND read_at IS NULL',
+    'SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND is_read = false',
     [req.user.sub]);
   return { unread: u.n };
 });

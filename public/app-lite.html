@@ -408,7 +408,7 @@
               '<div class="sub">' + (r.body.unread || 0) + ' unread · marked read on open</div>' +
               (rows.map(function (n) {
                 return '<div class="row"><div class="top"><div class="t">' + esc(n.title) + '</div>' +
-                  (n.read_at ? '' : '<span class="pill pending">new</span>') + '</div>' +
+                  (n.is_read ? '' : '<span class="pill pending">new</span>') + '</div>' +
                   '<div class="d">' + esc(n.body || '') + ' · ' +
                   esc((n.created_at || '').slice(0, 16).replace('T', ' ')) + '</div></div>';
               }).join('') || '<div class="center">No notifications.</div>')
