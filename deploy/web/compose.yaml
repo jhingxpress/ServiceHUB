@@ -33,6 +33,7 @@ services:
     env_file: [/opt/servicehub/api.env]
     ports:
       - "127.0.0.1:8091:8080"   # loopback-only; reached via SSH tunnel
+    volumes: [servicehub-uploads:/var/lib/servicehub-uploads]
     networks: [servicehub]
     depends_on:
       db: { condition: service_healthy }
@@ -72,3 +73,5 @@ networks:
 volumes:
   servicehub-pgdata:
     name: servicehub-pgdata
+  servicehub-uploads:
+    name: servicehub-uploads

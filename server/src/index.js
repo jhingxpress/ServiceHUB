@@ -7,6 +7,9 @@ const { Pool } = require('pg');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
+const fs = require('fs');
+const fsp = require('fs/promises');
+const path = require('path');
 const { migrate, seed } = require('./migrate');
 
 // numeric -> float (clients call .toFixed etc.; pg would return strings)
@@ -15,6 +18,12 @@ require('pg').types.setTypeParser(1700, parseFloat);
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const JWT_SECRET = process.env.JWT_SECRET;
 const PORT = Number(process.env.PORT || 8080);
+// Booking photo storage: dedicated private volume; served only through the
+// authorized endpoints below — never nginx, never booking lists.
+const UPLOAD_DIR = process.env.UPLOAD_DIR || '/var/lib/servicehub-uploads';
+const PHOTO_TYPES = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const MAX_PHOTOS_PER_BOOKING = 8;
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 const signAccess = (u) =>
@@ -150,12 +159,17 @@ fastify.post('/v1/bookings', { preHandler: fastify.auth }, async (req, reply) =>
        client_key || null]);
     if (!b) {
       // Idempotent replay: the first request committed; the client's
-      // response was lost. Return the same booking, insert nothing.
+      // response was lost. Return the same booking only when the payload
+      // matches — a key reused with different details is a conflict.
       const { rows: [existing] } = await client.query(
-        'SELECT id FROM bookings WHERE client_key=$1 AND customer_id=$2',
+        'SELECT * FROM bookings WHERE client_key=$1 AND customer_id=$2',
         [client_key, req.user.sub]);
       await client.query('COMMIT');
       if (!existing) return reply.code(409).send({ error: 'client_key already in use' });
+      const sameSchedule = !scheduled_at || !existing.scheduled_at
+        || new Date(scheduled_at).toISOString() === new Date(existing.scheduled_at).toISOString();
+      if (existing.service_id !== service_id || (existing.address || '') !== (address || '') || !sameSchedule)
+        return reply.code(409).send({ error: 'client_key reused with different booking' });
       const { rows: [full] } = await pool.query(`${BOOKING_SELECT} WHERE b.id=$1`, [existing.id]);
       return reply.code(200).send({ booking: full });
     }
@@ -274,6 +288,87 @@ fastify.post('/v1/notifications/read', { preHandler: fastify.auth }, async (req,
     'SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND is_read = false',
     [req.user.sub]);
   return { unread: u.n };
+});
+
+// ---------- booking photos ----------
+// Raw image bodies (no multipart): Content-Type carries the media type.
+for (const t of Object.keys(PHOTO_TYPES)) {
+  fastify.addContentTypeParser(t, { parseAs: 'buffer', bodyLimit: MAX_PHOTO_BYTES }, (req, body, done) => done(null, body));
+}
+const photoRow = (r) => ({ id: r.id, filename: r.filename, content_type: r.content_type, size: r.size, created_at: r.created_at });
+
+// Upload: authorized for the booking's customer or assigned provider.
+// Dedupe by (booking_id, sha256): a lost-response retry returns the same row.
+fastify.post('/v1/bookings/:id/photos', { preHandler: fastify.auth }, async (req, reply) => {
+  const ct = (req.headers['content-type'] || '').split(';')[0];
+  const ext = PHOTO_TYPES[ct];
+  if (!ext) return reply.code(415).send({ error: 'unsupported image type — jpeg, png or webp' });
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || !buf.length) return reply.code(400).send({ error: 'empty file' });
+  if (buf.length > MAX_PHOTO_BYTES) return reply.code(413).send({ error: 'photo over 5 MB' });
+  const b = await loadBookingAuthorized(req.params.id, req.user);
+  if (!b) return reply.code(404).send({ error: 'booking not found' });
+  const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  const rel = `${b.id}/${crypto.randomUUID()}${ext}`;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM bookings WHERE id=$1 FOR UPDATE', [b.id]);
+    const { rows: [c] } = await client.query(
+      'SELECT count(*)::int AS n FROM booking_photos WHERE booking_id=$1', [b.id]);
+    if (c.n >= MAX_PHOTOS_PER_BOOKING) {
+      await client.query('ROLLBACK');
+      return reply.code(409).send({ error: 'photo limit reached (8 per booking)' });
+    }
+    const { rows: [ins] } = await client.query(
+      `INSERT INTO booking_photos(booking_id,filename,content_type,size,sha256,uploaded_by)
+       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (booking_id,sha256) DO NOTHING RETURNING *`,
+      [b.id, rel, ct, buf.length, sha, req.user.sub]);
+    if (!ins) {
+      const { rows: [dup] } = await client.query(
+        'SELECT * FROM booking_photos WHERE booking_id=$1 AND sha256=$2', [b.id, sha]);
+      await client.query('COMMIT');
+      return reply.code(200).send({ photo: photoRow(dup) });
+    }
+    await client.query('COMMIT');
+    // Row committed; persist the binary. On write failure drop the row so a
+    // retry can never see metadata without a file.
+    try {
+      const dir = path.join(UPLOAD_DIR, b.id);
+      await fsp.mkdir(dir, { recursive: true });
+      await fsp.writeFile(path.join(UPLOAD_DIR, rel), buf);
+    } catch (e) {
+      await pool.query('DELETE FROM booking_photos WHERE id=$1', [ins.id]).catch(() => {});
+      throw e;
+    }
+    return reply.code(201).send({ photo: photoRow(ins) });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally { client.release(); }
+});
+
+fastify.get('/v1/bookings/:id/photos', { preHandler: fastify.auth }, async (req, reply) => {
+  const b = await loadBookingAuthorized(req.params.id, req.user);
+  if (!b) return reply.code(404).send({ error: 'booking not found' });
+  const { rows } = await pool.query(
+    'SELECT * FROM booking_photos WHERE booking_id=$1 ORDER BY created_at', [b.id]);
+  return { photos: rows.map(photoRow) };
+});
+
+// Binary fetch: same booking scope (customer or assigned provider only).
+fastify.get('/v1/photos/:pid', { preHandler: fastify.auth }, async (req, reply) => {
+  const { rows: [p] } = await pool.query(
+    `SELECT bp.*, b.customer_id, b.provider_id
+       FROM booking_photos bp JOIN bookings b ON b.id = bp.booking_id
+      WHERE bp.id=$1`, [req.params.pid]);
+  if (!p || req.user.role !== 'admin' && p.customer_id !== req.user.sub && p.provider_id !== req.user.sub)
+    return reply.code(404).send({ error: 'photo not found' });
+  const file = path.join(UPLOAD_DIR, p.filename);
+  if (!file.startsWith(path.resolve(UPLOAD_DIR)) || !fs.existsSync(file))
+    return reply.code(404).send({ error: 'photo not found' });
+  reply.type(p.content_type);
+  return reply.send(fs.createReadStream(file));
 });
 
 // ---------- generic REST surface (web facade backend) ----------

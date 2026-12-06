@@ -130,6 +130,11 @@ NB1=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content
 ck "new keyed booking distinct" "$(echo "$NB1" | J "['booking']['id'] != '$ID1'")" True
 NB2=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-19T11:00:00Z\",\"address\":\"6 New St\"}")
 ck "unkeyed booking still works" "$(echo "$NB2" | J "['booking']['status']")" pending
+# Keys are scoped to the signer and cannot be recycled for a different payload.
+ck "customer2 reuse of key -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT3" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-20T10:00:00Z\",\"address\":\"Other St\",\"client_key\":\"$KEY\"}")" 409
+ck "same key + different details -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-21T10:00:00Z\",\"address\":\"Different Addr\",\"client_key\":\"$KEY\"}")" 409
+# Same payload again is still a valid replay, not a conflict.
+ck "same key + same details -> 200 replay" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IDEM_BODY")" 200
 
 echo "=== RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
