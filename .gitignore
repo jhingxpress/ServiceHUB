@@ -1,52 +1,45 @@
-# Dependencies
-node_modules/
 
-# Expo
-.expo/
-dist/
-web-build/
-
-# Environment variables
-.env
-.env.local
-.env.production
-.env.beta-reset
-
-# Native
-*.orig.*
-*.jks
-*.p8
-*.p12
-*.key
-*.mobileprovision
-
-# Metro
-.metro-health-check*
-
-# Debug
-npm-debug.*
-yarn-debug.*
-yarn-error.*
-
-# macOS
-.DS_Store
-*.pem
-
-# Local env files
-.env*.local
-
-# Supabase temp files
-supabase/.temp/
-
-# Local schema dumps
-servicehub_schema_v1.sql
-
-# Beta reset generated artifacts
-reports/beta-reset/audit-*.md
-reports/beta-reset/beta-reset-report-*.md
-reports/beta-reset/beta-reset-resume-*.md
-reports/beta-reset/backup-*.sql
-
-# Keep permanent documentation
 !reports/beta-reset/DATABASE_AUDIT_REPORT.md
 !reports/beta-reset/POST_RESET_SAFETY_AUDIT.mddist-test/
+# Beta reset generated artifacts
+# Debug
+# Dependencies
+# Environment variables
+# Expo
+# Keep permanent documentation
+# Local env files
+# Local schema dumps
+# Metro
+# Native
+# Supabase temp files
+# macOS
+*.jks
+*.key
+*.mobileprovision
+*.orig.*
+*.p12
+*.p8
+*.pem
+.DS_Store
+.env
+.env*.local
+.env.beta-reset
+.env.local
+.env.production
+.expo/
+.metro-health-check*
+dist-an*/
+dist-test/
+dist/
+dist/
+node_modules/
+npm-debug.*
+reports/beta-reset/audit-*.md
+reports/beta-reset/backup-*.sql
+reports/beta-reset/beta-reset-report-*.md
+reports/beta-reset/beta-reset-resume-*.md
+servicehub_schema_v1.sql
+supabase/.temp/
+web-build/
+yarn-debug.*
+yarn-error.*
