@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TAGA — Dashboard (lite)</title>
+    <!--
+      Prototype: a lightweight signed-in dashboard against the same VPS API
+      and session contract as the full Expo web app. Used to compare
+      transferred bytes + time-to-usable vs the RNW bundle path. Not linked
+      from the app — a sizing exercise only.
+    -->
+    <style>
+      html, body { margin: 0; min-height: 100%; background: #f6f7f9; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif; }
+      .bar { background: #E31C3D; color: #fff; padding: 14px 20px; display: flex; align-items: center; justify-content: space-between; }
+      .bar b { font-size: 18px; }
+      .bar a, .bar button { color: #fff; font-size: 13px; text-decoration: none; background: rgba(255,255,255,.15); border: 0; border-radius: 7px; padding: 7px 12px; cursor: pointer; margin-left: 8px; }
+      .wrap { max-width: 720px; margin: 24px auto; padding: 0 16px; }
+      h1 { font-size: 20px; color: #0f172a; margin: 0 0 4px; }
+      .sub { color: #64748b; font-size: 13px; margin-bottom: 18px; }
+      .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 20px; }
+      .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 10px rgba(15,23,42,.06); text-align: center; }
+      .card .n { font-size: 24px; font-weight: 700; color: #E31C3D; }
+      .card .l { font-size: 12px; color: #64748b; }
+      .row { background: #fff; border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 2px 10px rgba(15,23,42,.06); }
+      .row .t { font-size: 14px; color: #0f172a; }
+      .row .d { font-size: 12px; color: #64748b; }
+      .pill { font-size: 12px; padding: 4px 10px; border-radius: 20px; background: #eef2ff; color: #4338ca; text-transform: capitalize; }
+      .err { color: #b91c1c; font-size: 13px; padding: 8px 0; }
+      button.retry { background: #E31C3D; color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; font-size: 13px; cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <div class="bar">
+      <b>TAGA</b>
+      <span>
+        <a href="/">Full app</a>
+        <button id="out">Sign out</button>
+      </span>
+    </div>
+    <div class="wrap">
+      <h1 id="hello">…</h1>
+      <div class="sub" id="role"></div>
+      <div class="cards">
+        <div class="card"><div class="n" id="cp">–</div><div class="l">Pending</div></div>
+        <div class="card"><div class="n" id="ca">–</div><div class="l">Active</div></div>
+        <div class="card"><div class="n" id="cd">–</div><div class="l">Completed</div></div>
+      </div>
+      <div id="list"></div>
+      <div class="err" id="err"></div>
+    </div>
+    <script>
+      (function () {
+        var KEY = 'servicehub-api-session';
+        var sess = null;
+        try { sess = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) {}
+        if (!sess || !sess.access_token) { location.replace('/'); return; }
+        var u = sess.user || {};
+        var hour = new Date().getHours();
+        var tod = hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
+        document.getElementById('hello').textContent = 'Good ' + tod + ', ' + (u.full_name || u.name || (u.email || 'there').split('@')[0]);
+        document.getElementById('role').textContent = (u.role || 'customer') + ' · ' + (u.email || '');
+
+        function load() {
+          fetch('/api/v1/bookings', { headers: { Authorization: 'Bearer ' + sess.access_token } })
+            .then(function (r) {
+              if (r.status === 401) { localStorage.removeItem(KEY); location.replace('/'); return null; }
+              return r.json();
+            })
+            .then(function (b) {
+              if (!b) return;
+              var rows = b.bookings || [];
+              var c = { pending: 0, active: 0, done: 0 };
+              rows.forEach(function (x) {
+                var s = (x.status || '').toLowerCase();
+                if (s === 'pending') c.pending++;
+                else if (s === 'completed' || s === 'cancelled' || s === 'rejected') c.done++;
+                else c.active++;
+              });
+              document.getElementById('cp').textContent = c.pending;
+              document.getElementById('ca').textContent = c.active;
+              document.getElementById('cd').textContent = c.done;
+              document.getElementById('list').innerHTML = rows.slice(0, 8).map(function (x) {
+                var d = (x.scheduled_at || x.created_at || '').slice(0, 16).replace('T', ' ');
+                return '<div class="row"><div><div class="t">' + (x.notes || 'Booking') + '</div>' +
+                       '<div class="d">' + d + '</div></div><div class="pill">' + (x.status || '') + '</div></div>';
+              }).join('') || '<div class="row"><div class="t">No bookings yet</div></div>';
+              document.getElementById('err').textContent = '';
+            })
+            .catch(function () {
+              var e = document.getElementById('err');
+              e.innerHTML = 'Could not load bookings. <button class="retry" onclick="window.__lite()">Retry</button>';
+            });
+        }
+        window.__lite = load;
+        load();
+
+        document.getElementById('out').addEventListener('click', function () {
+          if (sess.refresh_token) {
+            fetch('/api/v1/auth/logout', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ refresh_token: sess.refresh_token }),
+            }).catch(function () {});
+          }
+          localStorage.removeItem(KEY);
+          location.replace('/');
+        });
+      })();
+    </script>
+  </body>
+</html>
