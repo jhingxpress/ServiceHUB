@@ -1,3 +1,4 @@
+import { diag } from '../lib/diag';
 import { supabase } from '../lib/supabase';
 import { debugLogger } from './debugLogger';
 
@@ -139,7 +140,7 @@ export async function checkUserStatus(userId: string, caller?: string): Promise<
     .single();
   debugLogger.log('checkUserStatus_after_query', { caller: callerLabel, userId, t: Date.now() });
 
-  console.log('[STATUS CHECK]', {
+  diag('[STATUS CHECK]', {
     userId,
     data,
     error,
@@ -181,7 +182,7 @@ export async function checkUserStatus(userId: string, caller?: string): Promise<
     debugLogger.log('checkUserStatus_suspended', { userId, allowed: false });
     return { allowed: false, error: 'Your account is suspended. Contact support.' };
   }
-  console.log('[MODERATION]', { userId, status: data.status, path: 'checkUserStatus' });
+  diag('[MODERATION]', { userId, status: data.status, path: 'checkUserStatus' });
   if (data.status === 'banned') {
     debugLogger.log('checkUserStatus_banned', { userId, allowed: false });
     return { allowed: false, error: 'Your account has been banned.' };
