@@ -579,8 +579,14 @@ export default function App() {
   }, [fontsLoaded]);
 
   if (!fontsLoaded) {
-    // Return null — native splash screen stays visible
-    return null;
+    // Lightweight loading state while startup is pending. On native the
+    // splash screen covers this; on web it's the first paint after the
+    // entry bundle executes.
+    return (
+      <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: COLORS.primary }}>
+        <ActivityIndicator size="large" color="#FFFFFF" />
+      </View>
+    );
   }
 
   return (
