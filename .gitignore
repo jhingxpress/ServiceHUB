@@ -49,4 +49,4 @@ reports/beta-reset/backup-*.sql
 
 # Keep permanent documentation
 !reports/beta-reset/DATABASE_AUDIT_REPORT.md
-!reports/beta-reset/POST_RESET_SAFETY_AUDIT.md
+!reports/beta-reset/POST_RESET_SAFETY_AUDIT.mddist-test/
