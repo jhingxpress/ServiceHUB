@@ -37,8 +37,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - name: install API deps
-        run: npm ci --prefix server
+      - name: install API deps (no lockfile in server/, same as Dockerfile)
+        run: npm install --prefix server --no-audit --no-fund
       - name: fresh database — full migrate + API boot
         run: |
           node server/src/migrate.js
