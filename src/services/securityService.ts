@@ -1,5 +1,5 @@
 import { diag } from '../lib/diag';
-import { supabase } from '../lib/supabase';
+import { supabase, isApiBackend } from '../lib/supabase';
 import { debugLogger } from './debugLogger';
 
 export type RateLimitAction =
@@ -21,6 +21,10 @@ export interface SecurityCheckResult {
  * Check if login is rate-limited or account is locked
  */
 export async function checkLoginAllowed(email: string): Promise<SecurityCheckResult> {
+  // Lockout RPC is a no-op stub on the self-hosted API; the call always
+  // fails there (pre-login, no Bearer) and this function fails open anyway.
+  if (isApiBackend) return { allowed: true };
+
   const { data, error } = await supabase.rpc('is_account_locked', { p_email: email });
   if (error) {
     console.error('is_account_locked error:', error);
@@ -42,6 +46,9 @@ export async function logLoginAttempt(
   email: string,
   success: boolean
 ): Promise<void> {
+  // No-op stub on the self-hosted API.
+  if (isApiBackend) return;
+
   try {
     await supabase.rpc('log_login_attempt', {
       p_email: email,

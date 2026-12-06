@@ -25,6 +25,10 @@ if (!useApiBackend && (!supabaseUrl || !supabaseAnonKey)) {
 
 // Typed as SupabaseClient so call sites keep their inference; the facade
 // implements the subset of the surface the app uses.
+// True when the app talks to the self-hosted ServiceHub API instead of
+// hosted Supabase — lets callers skip Supabase-only RPCs the API stubs out.
+export const isApiBackend = useApiBackend;
+
 export const supabase = (useApiBackend
   ? apiFacade
   : createClient(supabaseUrl, supabaseAnonKey, {
