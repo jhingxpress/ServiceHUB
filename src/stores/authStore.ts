@@ -1,19 +1,27 @@
 import { create } from 'zustand';
-import { Alert } from 'react-native';
-import * as WebBrowser from 'expo-web-browser';
-import { makeRedirectUri } from 'expo-auth-session';
+import { Alert, Platform } from 'react-native';
 import { supabase } from '../lib/supabase';
 import { User, Provider } from '../types';
-import { registerPushToken, removePushToken } from '../services/notificationService';
+// expo-notifications/expo-device are native-only; keeping them behind
+// import() leaves them out of the web entry chunk entirely.
+const registerPushToken = (userId: string): Promise<any> =>
+  Platform.OS === 'web'
+    ? Promise.resolve()
+    : import('../services/notificationService').then((m) => m.registerPushToken(userId));
+const removePushToken = (userId: string): Promise<any> =>
+  Platform.OS === 'web'
+    ? Promise.resolve()
+    : import('../services/notificationService').then((m) => m.removePushToken(userId));
 import { checkLoginAllowed, logLoginAttempt, checkUserStatus } from '../services/securityService';
 import { useNotificationStore } from './notificationStore';
 import { BETA_MODE } from '../config/featureFlags';
 import { debugLogger } from '../services/debugLogger';
+import { diag } from '../lib/diag';
 
 let _moderationAlertShown = false;
 
 function showModerationAlert(error?: string) {
-  console.log('[MODERATION ALERT]', error);
+  diag('[MODERATION ALERT]', error);
   if (_moderationAlertShown) return;
   const lower = error?.toLowerCase() ?? '';
   if (lower.includes('suspended')) {
@@ -55,7 +63,7 @@ function subscribeToModerationRealtime(
   setState: (partial: Partial<AuthState>) => void,
 ) {
   unsubscribeFromModerationRealtime(getState, setState);
-  console.log('[REALTIME MODERATION] subscribed', { userId });
+  diag('[REALTIME MODERATION] subscribed', { userId });
   const channel = supabase
     .channel(`moderation-${userId}`)
     .on(
@@ -68,9 +76,9 @@ function subscribeToModerationRealtime(
       },
       (payload) => {
         const newStatus = (payload.new as { status?: string })?.status;
-        console.log('[REALTIME MODERATION] status changed', { userId, newStatus });
+        diag('[REALTIME MODERATION] status changed', { userId, newStatus });
         if (newStatus === 'suspended' || newStatus === 'banned') {
-          console.log('[REALTIME MODERATION] signing out', { userId, newStatus });
+          diag('[REALTIME MODERATION] signing out', { userId, newStatus });
           showModerationAlert(
             newStatus === 'banned'
               ? 'Your account has been banned.'
@@ -155,7 +163,7 @@ async function fetchProviderProfile(userId: string): Promise<Provider | null> {
 async function syncUserProfile(sessionUser: { id: string; email?: string; user_metadata?: Record<string, unknown>; app_metadata?: Record<string, unknown>; email_confirmed_at?: string | null }): Promise<{ profile: User | null; providerProfile: Provider | null }> {
   const t0 = Date.now();
   debugLogger.log('syncUserProfile_enter', { userId: sessionUser.id, t: t0 });
-  console.log('[TRACE][syncUserProfile] start', {
+  diag('[TRACE][syncUserProfile] start', {
     userId: sessionUser.id,
     email: sessionUser.email ?? null,
     email_confirmed_at: sessionUser.email_confirmed_at ?? null,
@@ -203,7 +211,7 @@ async function syncUserProfile(sessionUser: { id: string; email?: string; user_m
     }
   } else if (profile.email_verified !== isVerified) {
     // public.users.email_verified is stale (e.g. user verified email after initial signup)
-    console.log('[AUTH] syncUserProfile: syncing email_verified', {
+    diag('[AUTH] syncUserProfile: syncing email_verified', {
       id: sessionUser.id,
       old: profile.email_verified,
       new: isVerified,
@@ -219,7 +227,7 @@ async function syncUserProfile(sessionUser: { id: string; email?: string; user_m
     if (!updateError && updatedProfile) {
       profile = updatedProfile as User | null;
     } else {
-      console.log('[AUTH] syncUserProfile: DB update failed, correcting in-memory:', updateError?.message);
+      diag('[AUTH] syncUserProfile: DB update failed, correcting in-memory:', updateError?.message);
       profile.email_verified = isVerified;
     }
   }
@@ -230,7 +238,7 @@ async function syncUserProfile(sessionUser: { id: string; email?: string; user_m
       ? await fetchProviderProfile(sessionUser.id)
       : null;
   debugLogger.log('syncUserProfile_after_providerFetch', { hasProviderProfile: !!providerProfile, totalMs: Date.now() - t0 });
-  console.log('[TRACE][syncUserProfile] result', {
+  diag('[TRACE][syncUserProfile] result', {
     userId: sessionUser.id,
     hasProfile: !!profile,
     role: profile?.role ?? null,
@@ -255,15 +263,15 @@ async function bootstrapAuthenticatedUser(
 ): Promise<void> {
   const _tb0 = Date.now();
   debugLogger.log('bootstrapAuthenticatedUser_start', { userId: sessionUser.id, t: _tb0 });
-  console.log('[BOOTSTRAP] start — userId:', sessionUser.id);
+  diag('[BOOTSTRAP] start — userId:', sessionUser.id);
   try {
     const statusCheck = await checkUserStatus(sessionUser.id, 'SIGNED_IN');
     debugLogger.log('bootstrapAuthenticatedUser_after_checkUserStatus', { allowed: statusCheck.allowed, error: statusCheck.error, ms: Date.now() - _tb0 });
     if (!statusCheck.allowed) {
-      console.log('Moderation status:', statusCheck.error);
-      console.log('[BOOTSTRAP] status check failed — signing out');
+      diag('Moderation status:', statusCheck.error);
+      diag('[BOOTSTRAP] status check failed — signing out');
       showModerationAlert(statusCheck.error);
-      console.log('[MODERATION SIGNOUT]', { reason: statusCheck.error });
+      diag('[MODERATION SIGNOUT]', { reason: statusCheck.error });
       unsubscribeFromModerationRealtime(get, set);
       await supabase.auth.signOut();
       set({ user: null, providerProfile: null, sessionExpiresAt: null, emailJustVerified: false, passwordResetMode: false, mustChangePassword: false, currentPassword: null });
@@ -283,7 +291,7 @@ async function bootstrapAuthenticatedUser(
       useNotificationStore.getState().subscribeToNotifications(profile.id);
     }
     debugLogger.log('bootstrapAuthenticatedUser_end', { userId: profile?.id, role: profile?.role, totalMs: Date.now() - _tb0 });
-    console.log('[BOOTSTRAP] complete — role:', profile?.role);
+    diag('[BOOTSTRAP] complete — role:', profile?.role);
   } catch (err) {
     debugLogger.log('bootstrapAuthenticatedUser_error', { error: err instanceof Error ? err.message : String(err), ms: Date.now() - _tb0 });
     console.error('[BOOTSTRAP] error:', err);
@@ -312,7 +320,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   initialize: async () => {
     const _ti0 = Date.now();
     debugLogger.log('initialize_start', { t: _ti0 });
-    console.log('[AUTH] initialize: start');
+    diag('[AUTH] initialize: start');
     // Prevent duplicate auth listeners
     const existingUnsubscribe = get().authListenerUnsubscribe;
     if (existingUnsubscribe) {
@@ -321,16 +329,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
     // Always set up listener first so signUp events are never missed
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
-      console.log('[AUTH] onAuthStateChange event:', event, 'userId:', session?.user?.id, 'email_confirmed_at:', session?.user?.email_confirmed_at);
+      diag('[AUTH] onAuthStateChange event:', event, 'userId:', session?.user?.id, 'email_confirmed_at:', session?.user?.email_confirmed_at);
       if (event === 'INITIAL_SESSION' && session?.user) {
         // INITIAL_SESSION fires when listener attaches; let initialize() handle cold boot
-        console.log('[AUTH] INITIAL_SESSION — deferring to initialize()');
+        diag('[AUTH] INITIAL_SESSION — deferring to initialize()');
         return;
       }
       if (event === 'SIGNED_IN' && session?.user) {
         const _t0 = Date.now();
         debugLogger.log('SIGNED_IN_handler_start', { userId: session.user.id, t: _t0 });
-        console.log('[GOOGLE-LISTENER] SIGNED_IN event — userId:', session.user.id, 'email_confirmed_at:', session.user.email_confirmed_at, 'provider:', session.user.app_metadata?.provider);
+        diag('[GOOGLE-LISTENER] SIGNED_IN event — userId:', session.user.id, 'email_confirmed_at:', session.user.email_confirmed_at, 'provider:', session.user.app_metadata?.provider);
 
         // ── In-memory checks only — NO Supabase calls allowed inside this callback.
         // Supabase JS awaits every onAuthStateChange subscriber before releasing its
@@ -345,11 +353,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             // Password reset flow: the user proved email ownership by receiving the
             // reset link. Enforcing email_confirmed_at here would sign them out and
             // destroy the recovery session before they can set a new password.
-            console.log('[GOOGLE-LISTENER] SIGNED_IN: recovery flow active — skipping email_confirmed_at enforcement');
+            diag('[GOOGLE-LISTENER] SIGNED_IN: recovery flow active — skipping email_confirmed_at enforcement');
           } else {
             // Defer signOut — calling supabase.auth.signOut() inside the callback
             // would also deadlock on the auth lock.
-            console.log('[GOOGLE-LISTENER] SIGNED_IN: email_confirmed_at is null — scheduling deferred signOut');
+            diag('[GOOGLE-LISTENER] SIGNED_IN: email_confirmed_at is null — scheduling deferred signOut');
             debugLogger.log('SIGNED_IN_handler_end', { reason: 'deferred_signout_unverified', totalMs: Date.now() - _t0 });
             setTimeout(() => {
               supabase.auth.signOut()
@@ -360,10 +368,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           }
         }
         if (BETA_MODE && !session.user.email_confirmed_at) {
-          console.log('[GOOGLE-LISTENER] BETA_MODE: bypassing email verification on SIGNED_IN');
+          diag('[GOOGLE-LISTENER] BETA_MODE: bypassing email verification on SIGNED_IN');
         }
         if (!session.user.email_confirmed_at && isOAuthProvider) {
-          console.log('[GOOGLE-LISTENER] SIGNED_IN: OAuth user with null email_confirmed_at — skipping enforcement (Google pre-verifies emails)');
+          diag('[GOOGLE-LISTENER] SIGNED_IN: OAuth user with null email_confirmed_at — skipping enforcement (Google pre-verifies emails)');
         }
 
         // Capture session data before the callback frame is discarded.
@@ -390,12 +398,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         // lock exactly as SIGNED_IN did — so we defer all work via setTimeout.
         if (get().isAuthenticating) {
           debugLogger.log('USER_UPDATED_skipped', { reason: 'isAuthenticating=true', userId: session.user.id, t: _tu0 });
-          console.log('[GOOGLE-LISTENER] USER_UPDATED: skipped — bootstrapAuthenticatedUser is active');
+          diag('[GOOGLE-LISTENER] USER_UPDATED: skipped — bootstrapAuthenticatedUser is active');
           return;
         }
 
         debugLogger.log('USER_UPDATED_handler_start', { userId: session.user.id, t: _tu0 });
-        console.log('[GOOGLE-LISTENER] USER_UPDATED event — userId:', session.user.id, 'email_confirmed_at:', session.user.email_confirmed_at, 'provider:', session.user.app_metadata?.provider);
+        diag('[GOOGLE-LISTENER] USER_UPDATED event — userId:', session.user.id, 'email_confirmed_at:', session.user.email_confirmed_at, 'provider:', session.user.app_metadata?.provider);
 
         // Capture before the callback frame is discarded.
         const updatedUser = session.user;
@@ -414,9 +422,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
                 // Password reset flow: user is on ResetPasswordScreen submitting updateUser().
                 // passwordResetMode is still true here (cleared by handleContinue after success).
                 // Signing out would invalidate the session mid-reset.
-                console.log('[GOOGLE-LISTENER] USER_UPDATED: recovery flow active — skipping email_confirmed_at enforcement');
+                diag('[GOOGLE-LISTENER] USER_UPDATED: recovery flow active — skipping email_confirmed_at enforcement');
               } else {
-                console.log('[GOOGLE-LISTENER] USER_UPDATED: email_confirmed_at is null — signing out');
+                diag('[GOOGLE-LISTENER] USER_UPDATED: email_confirmed_at is null — signing out');
                 await supabase.auth.signOut();
                 set({ user: null, providerProfile: null, sessionExpiresAt: null, emailJustVerified: false, passwordResetMode: false, mustChangePassword: false, currentPassword: null });
                 useNotificationStore.getState().unsubscribeFromNotifications();
@@ -425,19 +433,19 @@ export const useAuthStore = create<AuthState>((set, get) => ({
               }
             }
             if (BETA_MODE && !updatedUser.email_confirmed_at) {
-              console.log('[GOOGLE-LISTENER] BETA_MODE: bypassing email verification on USER_UPDATED');
+              diag('[GOOGLE-LISTENER] BETA_MODE: bypassing email verification on USER_UPDATED');
             }
             if (!updatedUser.email_confirmed_at && isOAuthProviderUpdated) {
-              console.log('[GOOGLE-LISTENER] USER_UPDATED: OAuth user with null email_confirmed_at — skipping enforcement');
+              diag('[GOOGLE-LISTENER] USER_UPDATED: OAuth user with null email_confirmed_at — skipping enforcement');
             }
             debugLogger.log('USER_UPDATED_before_checkUserStatus', { ms: Date.now() - _td0 });
             const statusCheck = await checkUserStatus(updatedUser.id, 'USER_UPDATED');
             debugLogger.log('USER_UPDATED_after_checkUserStatus', { allowed: statusCheck.allowed, error: statusCheck.error, ms: Date.now() - _td0 });
             if (!statusCheck.allowed) {
-              console.log('Moderation status:', statusCheck.error);
-              console.log('[GOOGLE-LISTENER] USER_UPDATED: status check failed — signing out');
+              diag('Moderation status:', statusCheck.error);
+              diag('[GOOGLE-LISTENER] USER_UPDATED: status check failed — signing out');
               showModerationAlert(statusCheck.error);
-              console.log('[MODERATION SIGNOUT]', { reason: statusCheck.error });
+              diag('[MODERATION SIGNOUT]', { reason: statusCheck.error });
               unsubscribeFromModerationRealtime(get, set);
               await supabase.auth.signOut();
               set({ user: null, providerProfile: null, sessionExpiresAt: null, emailJustVerified: false, passwordResetMode: false, mustChangePassword: false, currentPassword: null });
@@ -475,7 +483,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             if (profile) {
               subscribeToModerationRealtime(profile.id, get, set);
             }
-            console.log('[GOOGLE-LISTENER] USER_UPDATED: user state set', { role: profile?.role });
+            diag('[GOOGLE-LISTENER] USER_UPDATED: user state set', { role: profile?.role });
             debugLogger.log('USER_UPDATED_deferred_end', { totalMs: Date.now() - _td0 });
           } catch (err) {
             debugLogger.log('USER_UPDATED_deferred_error', { error: err instanceof Error ? err.message : String(err), ms: Date.now() - _td0 });
@@ -483,17 +491,17 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           }
         }, 0);
       } else if (event === 'TOKEN_REFRESHED' && session) {
-        console.log('[GOOGLE-LISTENER] TOKEN_REFRESHED');
+        diag('[GOOGLE-LISTENER] TOKEN_REFRESHED');
         const expiresAt = session.expires_at ? session.expires_at * 1000 : null;
         set({ sessionExpiresAt: expiresAt });
       } else if (event === 'SIGNED_OUT') {
         debugLogger.log('SIGNED_OUT', { previousUserId: get().user?.id ?? null });
         debugLogger.log('set_user_null', { file: 'authStore.ts', function: 'SIGNED_OUT_listener' });
-        console.log('[GOOGLE-LISTENER] SIGNED_OUT — clearing user state');
-        console.log('[TRACE][SIGNED_OUT] store user before clear', { currentUserId: get().user?.id ?? null });
+        diag('[GOOGLE-LISTENER] SIGNED_OUT — clearing user state');
+        diag('[TRACE][SIGNED_OUT] store user before clear', { currentUserId: get().user?.id ?? null });
         set({ user: null, providerProfile: null, sessionExpiresAt: null, emailJustVerified: false, passwordResetMode: false, mustChangePassword: false, currentPassword: null });
         useNotificationStore.getState().unsubscribeFromNotifications();
-        console.log('[TRACE][SIGNED_OUT] store user after clear', { currentUserId: get().user?.id ?? null });
+        diag('[TRACE][SIGNED_OUT] store user after clear', { currentUserId: get().user?.id ?? null });
       }
     });
 
@@ -505,13 +513,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       debugLogger.log('initialize_after_getSession', { hasSession: !!session, hasError: !!error, ms: Date.now() - _ti0 });
 
       if (error || !session?.user) {
-        console.log('[AUTH] initialize: no session');
+        diag('[AUTH] initialize: no session');
         debugLogger.log('initialize_end', { reason: 'no_session', totalMs: Date.now() - _ti0 });
         set({ isInitialized: true });
         return;
       }
 
-      console.log('[AUTH] initialize: session found', {
+      diag('[AUTH] initialize: session found', {
         userId: session.user.id,
         email: session.user.email,
         email_confirmed_at: session.user.email_confirmed_at,
@@ -528,44 +536,44 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       // If local cache shows unverified, refresh from server before enforcing.
       let emailConfirmedAt = session.user.email_confirmed_at;
       if (!emailConfirmedAt && !isOAuthProvider) {
-        console.log('[AUTH] initialize: local cache shows unverified, refreshing from server...');
+        diag('[AUTH] initialize: local cache shows unverified, refreshing from server...');
         debugLogger.log('initialize_before_getUser', { ms: Date.now() - _ti0 });
         const { data: { user: refreshedUser }, error: refreshError } = await supabase.auth.getUser();
         debugLogger.log('initialize_after_getUser', { hasUser: !!refreshedUser, ms: Date.now() - _ti0 });
         if (!refreshError && refreshedUser) {
           emailConfirmedAt = refreshedUser.email_confirmed_at;
-          console.log('[AUTH] initialize: server refresh result', {
+          diag('[AUTH] initialize: server refresh result', {
             email_confirmed_at: refreshedUser.email_confirmed_at,
           });
         }
       }
       if (!emailConfirmedAt && isOAuthProvider) {
-        console.log('[AUTH] initialize: OAuth user with null email_confirmed_at — skipping enforcement');
+        diag('[AUTH] initialize: OAuth user with null email_confirmed_at — skipping enforcement');
         emailConfirmedAt = session.user.email_confirmed_at || new Date().toISOString();
       }
       if (BETA_MODE && !emailConfirmedAt) {
-        console.log('[AUTH] BETA_MODE: bypassing email verification in initialize');
+        diag('[AUTH] BETA_MODE: bypassing email verification in initialize');
         emailConfirmedAt = session.user.email_confirmed_at || new Date().toISOString();
       }
 
       if (!emailConfirmedAt) {
-        console.log('[AUTH] initialize: user unverified, signing out');
+        diag('[AUTH] initialize: user unverified, signing out');
         await supabase.auth.signOut();
         debugLogger.log('initialize_end', { reason: 'signOut_unverified', totalMs: Date.now() - _ti0 });
         set({ isInitialized: true });
         return;
       }
 
-      console.log('[AUTH] initialize: user verified, proceeding');
+      diag('[AUTH] initialize: user verified, proceeding');
 
       debugLogger.log('initialize_before_checkUserStatus', { userId: session.user.id, ms: Date.now() - _ti0 });
       const statusCheck = await checkUserStatus(session.user.id, 'initialize');
       debugLogger.log('initialize_after_checkUserStatus', { allowed: statusCheck.allowed, error: statusCheck.error, ms: Date.now() - _ti0 });
       if (!statusCheck.allowed) {
-        console.log('Moderation status:', statusCheck.error);
-        console.log('[AUTH] initialize: status check failed');
+        diag('Moderation status:', statusCheck.error);
+        diag('[AUTH] initialize: status check failed');
         showModerationAlert(statusCheck.error);
-        console.log('[MODERATION SIGNOUT]', { reason: statusCheck.error });
+        diag('[MODERATION SIGNOUT]', { reason: statusCheck.error });
         unsubscribeFromModerationRealtime(get, set);
         await supabase.auth.signOut();
         debugLogger.log('initialize_end', { reason: 'signOut_status_check_failed', totalMs: Date.now() - _ti0 });
@@ -606,18 +614,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     // which contend for the Supabase session lock and cause hangs.
     if (get().isAuthenticating) {
       debugLogger.log('validateSession_skipped', { reason: 'isAuthenticating=true', caller: 'AppState_active' });
-      console.log('[TRACE][validateSession] skipped — SIGNED_IN handler in progress');
+      diag('[TRACE][validateSession] skipped — SIGNED_IN handler in progress');
       return;
     }
     debugLogger.log('validateSession_start', { caller: 'AppState_active', t: Date.now() });
-    console.log('[TRACE][validateSession] invoked');
+    diag('[TRACE][validateSession] invoked');
     try {
       debugLogger.log('validateSession_before_getSession', { t: Date.now() });
       const { data: { session }, error } = await supabase.auth.getSession();
       debugLogger.log('validateSession_after_getSession', { hasSession: !!session, t: Date.now() });
 
       if (error || !session?.user) {
-        console.log('[TRACE][validateSession] no active session', {
+        diag('[TRACE][validateSession] no active session', {
           hadError: !!error,
           storeUserPresent: !!get().user,
         });
@@ -639,30 +647,30 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ sessionExpiresAt: expiresAt });
 
       if (!get().user) {
-        console.log('[TRACE][validateSession] store user missing but session exists — syncing', {
+        diag('[TRACE][validateSession] store user missing but session exists — syncing', {
           sessionUserId: session.user.id,
         });
         // Re-check: SIGNED_IN handler may have started while we awaited getSession()
         if (get().isAuthenticating) {
           debugLogger.log('validateSession_skipped_mid', { reason: 'isAuthenticating set after getSession', t: Date.now() });
-          console.log('[TRACE][validateSession] aborting mid-flow — SIGNED_IN handler started');
+          diag('[TRACE][validateSession] aborting mid-flow — SIGNED_IN handler started');
           return;
         }
         debugLogger.log('validateSession_before_checkUserStatus', { userId: session.user.id, t: Date.now() });
         const statusCheck = await checkUserStatus(session.user.id, 'validateSession');
         debugLogger.log('validateSession_after_checkUserStatus', { allowed: statusCheck.allowed, t: Date.now() });
         if (!statusCheck.allowed) {
-          console.log('Moderation status:', statusCheck.error);
-          console.log('[TRACE][validateSession] status check failed, signing out');
+          diag('Moderation status:', statusCheck.error);
+          diag('[TRACE][validateSession] status check failed, signing out');
           showModerationAlert(statusCheck.error);
-          console.log('[MODERATION SIGNOUT]', { reason: statusCheck.error });
+          diag('[MODERATION SIGNOUT]', { reason: statusCheck.error });
           await get().signOut();
           return;
         }
         debugLogger.log('validateSession_before_syncUserProfile', { userId: session.user.id, t: Date.now() });
         const { profile, providerProfile } = await syncUserProfile(session.user);
         debugLogger.log('validateSession_after_syncUserProfile', { hasProfile: !!profile, t: Date.now() });
-        console.log('[TRACE][validateSession] sync result when user missing', {
+        diag('[TRACE][validateSession] sync result when user missing', {
           profilePresent: !!profile,
           providerPresent: !!providerProfile,
         });
@@ -687,10 +695,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   signIn: async (email, password, captchaToken) => {
     set({ isLoading: true });
     try {
-      console.log('[TRACE][signIn] start', { email });
+      diag('[TRACE][signIn] start', { email });
       const lockout = await checkLoginAllowed(email);
       if (!lockout.allowed) {
-        console.log('[TRACE][signIn] blocked by lockout');
+        diag('[TRACE][signIn] blocked by lockout');
         throw new Error(lockout.error || 'Account temporarily locked. Please try again later.');
       }
       const { data, error } = await supabase.auth.signInWithPassword({
@@ -698,7 +706,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         password,
         options: captchaToken ? { captchaToken } : undefined,
       });
-      console.log('[TRACE][signIn] supabase response', { hasUser: !!data.user, hasSession: !!data.session, error: error?.message ?? null });
+      diag('[TRACE][signIn] supabase response', { hasUser: !!data.user, hasSession: !!data.session, error: error?.message ?? null });
       if (error) {
         await logLoginAttempt(email, false);
         throw error;
@@ -706,30 +714,30 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       await logLoginAttempt(email, true);
       if (data.user) {
         // Enforce email verification before allowing login
-        console.log('[AUTH] signIn: user data', {
+        diag('[AUTH] signIn: user data', {
           userId: data.user.id,
           email: data.user.email,
           email_confirmed_at: data.user.email_confirmed_at,
         });
         if (!BETA_MODE && !data.user.email_confirmed_at) {
-          console.log('[AUTH] signIn: user unverified, rejecting login');
+          diag('[AUTH] signIn: user unverified, rejecting login');
           await supabase.auth.signOut();
           throw new Error('Please verify your email before signing in.');
         }
         if (BETA_MODE && !data.user.email_confirmed_at) {
-          console.log('[AUTH] BETA_MODE: bypassing email verification for login');
+          diag('[AUTH] BETA_MODE: bypassing email verification for login');
         }
         const statusCheck = await checkUserStatus(data.user.id, 'signIn');
-        console.log('Moderation status:', statusCheck.error);
+        diag('Moderation status:', statusCheck.error);
         if (!statusCheck.allowed) {
           showModerationAlert(statusCheck.error);
-          console.log('[MODERATION SIGNOUT]', { reason: statusCheck.error, path: 'signIn' });
+          diag('[MODERATION SIGNOUT]', { reason: statusCheck.error, path: 'signIn' });
           await supabase.auth.signOut();
           throw new Error(statusCheck.error || 'Account access denied.');
         }
         const expiresAt = data.session?.expires_at ? data.session.expires_at * 1000 : null;
         const { profile, providerProfile } = await syncUserProfile(data.user);
-        console.log('[TRACE][signIn] sync result', { profilePresent: !!profile, providerPresent: !!providerProfile, expiresAt });
+        diag('[TRACE][signIn] sync result', { profilePresent: !!profile, providerPresent: !!providerProfile, expiresAt });
         resetModerationAlert();
         const needsPasswordChange = profile?.must_change_password === true;
         set({
@@ -752,14 +760,20 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ isLoading: true });
     try {
       debugLogger.log('signInWithGoogle_start', {});
-      console.log('[TRACE][google] start');
+      diag('[TRACE][google] start');
+      // OAuth helpers load on demand — Google sign-in is not on the
+      // first-screen path (and expo-web-browser is native-focused).
+      const [{ makeRedirectUri }, WebBrowser] = await Promise.all([
+        import('expo-auth-session'),
+        import('expo-web-browser'),
+      ]);
       // Use explicit redirect URI with path for OAuth callback
       const redirectTo = makeRedirectUri({
         scheme: 'com.servicehub.app',
         path: 'oauth-callback',
       });
       debugLogger.log('makeRedirectUri_result', { redirectTo });
-      console.log('[AUTH] Google OAuth redirectTo:', redirectTo);
+      diag('[AUTH] Google OAuth redirectTo:', redirectTo);
 
       const { data, error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
@@ -769,13 +783,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         },
       });
       debugLogger.log('signInWithOAuth_response', { hasUrl: !!data?.url, error: error?.message ?? null });
-      console.log('[TRACE][google] signInWithOAuth response', { hasUrl: !!data?.url, error: error?.message ?? null });
+      diag('[TRACE][google] signInWithOAuth response', { hasUrl: !!data?.url, error: error?.message ?? null });
       if (error) {
-        console.log('[AUTH] signInWithOAuth error:', error.message);
+        diag('[AUTH] signInWithOAuth error:', error.message);
         throw error;
       }
       if (!data?.url) {
-        console.log('[AUTH] signInWithOAuth returned no URL');
+        diag('[AUTH] signInWithOAuth returned no URL');
         throw new Error('Failed to start Google sign-in. Please try again.');
       }
 
@@ -784,62 +798,62 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       // this flag and skips — preventing a concurrent checkUserStatus race.
       set({ isAuthenticating: true });
       debugLogger.log('openAuthSessionAsync_start', { url: data.url.substring(0, 50) + '...', redirectTo });
-      console.log('[AUTH] Opening auth session...');
+      diag('[AUTH] Opening auth session...');
       const result = await WebBrowser.openAuthSessionAsync(data.url, redirectTo);
       debugLogger.log('openAuthSessionAsync_result', { type: result.type, hasUrl: !!(result as any).url });
-      console.log('[AUTH] Auth session result:', result.type);
+      diag('[AUTH] Auth session result:', result.type);
 
       if (result.type === 'cancel') {
         debugLogger.log('oauth_cancelled', {});
-        console.log('[AUTH] User cancelled Google sign-in');
+        diag('[AUTH] User cancelled Google sign-in');
         set({ isAuthenticating: false });
         return;
       }
       if (result.type === 'dismiss') {
         debugLogger.log('oauth_dismissed', {});
-        console.log('[AUTH] Google sign-in dismissed');
+        diag('[AUTH] Google sign-in dismissed');
         set({ isAuthenticating: false });
         return;
       }
       if (result.type !== 'success' || !result.url) {
         debugLogger.log('oauth_failed', { type: result.type, hasUrl: !!(result as any).url });
-        console.log('[AUTH] Auth session failed or returned no URL');
+        diag('[AUTH] Auth session failed or returned no URL');
         throw new Error('Google sign-in was interrupted. Please try again.');
       }
 
       debugLogger.log('oauth_success', { callbackUrl: result.url });
-      console.log('[GOOGLE] OAuth success');
+      diag('[GOOGLE] OAuth success');
       const url = new URL(result.url);
       const code = url.searchParams.get('code');
       const errorDesc = url.searchParams.get('error_description');
       debugLogger.log('oauth_callback_parsed', { hasCode: !!code, hasError: !!errorDesc });
       if (errorDesc) {
         debugLogger.log('oauth_callback_error', { error: errorDesc });
-        console.log('[AUTH] OAuth callback error:', errorDesc);
+        diag('[AUTH] OAuth callback error:', errorDesc);
         throw new Error(errorDesc);
       }
       if (!code) {
         debugLogger.log('oauth_no_code', { url: result.url });
-        console.log('[AUTH] No authorization code in callback URL');
+        diag('[AUTH] No authorization code in callback URL');
         throw new Error('Authentication failed. Please try again.');
       }
 
       debugLogger.log('exchangeCodeForSession_start', { code: code.substring(0, 10) + '...' });
-      console.log('[GOOGLE] Exchanging code for session...');
+      diag('[GOOGLE] Exchanging code for session...');
       const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
       if (exchangeError) {
         debugLogger.log('exchangeCodeForSession_error', { error: exchangeError.message });
-        console.log('[GOOGLE] exchangeCodeForSession error:', exchangeError.message);
+        diag('[GOOGLE] exchangeCodeForSession error:', exchangeError.message);
         throw exchangeError;
       }
       debugLogger.log('exchangeCodeForSession_success', {});
-      console.log('[GOOGLE] Session created via exchangeCodeForSession — SIGNED_IN listener will handle profile sync');
+      diag('[GOOGLE] Session created via exchangeCodeForSession — SIGNED_IN listener will handle profile sync');
       // Do NOT call checkUserStatus/syncUserProfile here.
       // exchangeCodeForSession fires the SIGNED_IN event which is handled by
       // onAuthStateChange. That listener is the single owner of post-auth profile
       // sync. Running both concurrently causes session-lock contention and 30s+ hangs.
     } catch (err) {
-      console.log('[GOOGLE] sign-in error:', err instanceof Error ? err.message : String(err));
+      diag('[GOOGLE] sign-in error:', err instanceof Error ? err.message : String(err));
       set({ isAuthenticating: false });
       throw err;
     } finally {
@@ -848,7 +862,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   signUp: async ({ email, password, fullName, role, phone, acceptedTerms }, captchaToken) => {
-    console.log('[AUTHSTORE] signUp called');
+    diag('[AUTHSTORE] signUp called');
     set({ isLoading: true });
     try {
       const consentTimestamp = acceptedTerms ? new Date().toISOString() : null;
@@ -868,7 +882,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           emailRedirectTo: 'com.servicehub.app://verify',
         },
       });
-      console.log('[SIGNUP RESULT]', {
+      diag('[SIGNUP RESULT]', {
         hasUser: !!data?.user,
         hasSession: !!data?.session,
         errorMessage: error?.message,
@@ -879,18 +893,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         const errMsg = (error.message ?? '').toLowerCase();
         if (errMsg.includes('rate limit') || errMsg.includes('email rate limit')) {
           debugLogger.log('signup_rate_limited', { t: Date.now() });
-          console.log('[AUTHSTORE] signup_rate_limited');
+          diag('[AUTHSTORE] signup_rate_limited');
         } else if (errMsg.includes('already registered') || errMsg.includes('user already registered')) {
           debugLogger.log('signup_existing_account', { t: Date.now() });
-          console.log('[AUTHSTORE] signup_existing_account');
+          diag('[AUTHSTORE] signup_existing_account');
         }
-        console.log('[AUTHSTORE] signUp failed:', error.message);
+        diag('[AUTHSTORE] signUp failed:', error.message);
         throw error;
       }
       if (data.user) {
-        console.log('[AUTHSTORE] signUp success for user:', data.user.id);
+        diag('[AUTHSTORE] signUp success for user:', data.user.id);
         if (BETA_MODE) {
-          console.log('[AUTHSTORE] BETA_MODE: bypassing email verification, setting user state');
+          diag('[AUTHSTORE] BETA_MODE: bypassing email verification, setting user state');
           const { profile, providerProfile } = await syncUserProfile(data.user);
           const { data: { session } } = await supabase.auth.getSession();
           const expiresAt = session?.expires_at ? session.expires_at * 1000 : null;
@@ -932,9 +946,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         catchMsg.includes('network')
       ) {
         debugLogger.log('signup_network_error', { t: Date.now() });
-        console.log('[AUTHSTORE] signup_network_error');
+        diag('[AUTHSTORE] signup_network_error');
       }
-      console.log('[AUTHSTORE] signUp failed:', err instanceof Error ? err.message : String(err));
+      diag('[AUTHSTORE] signUp failed:', err instanceof Error ? err.message : String(err));
       throw err;
     } finally {
       set({ isLoading: false });
@@ -951,13 +965,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     });
     if (error) throw error;
     debugLogger.log('resend_verification_sent', { t: Date.now() });
-    console.log('[AUTHSTORE] resend_verification_sent');
+    diag('[AUTHSTORE] resend_verification_sent');
   },
 
   checkEmailVerified: async () => {
-    console.log('[VERIFY] checkEmailVerified: fetching fresh user from server...');
+    diag('[VERIFY] checkEmailVerified: fetching fresh user from server...');
     if (BETA_MODE) {
-      console.log('[VERIFY] BETA_MODE: bypassing email verification check');
+      diag('[VERIFY] BETA_MODE: bypassing email verification check');
       const { data: { user: authUser } } = await supabase.auth.getUser();
       if (authUser) {
         const { profile, providerProfile } = await syncUserProfile(authUser);
@@ -969,12 +983,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
     const { data: { user: authUser }, error } = await supabase.auth.getUser();
     if (error || !authUser) {
-      console.log('[VERIFY] checkEmailVerified: getUser failed', error?.message);
+      diag('[VERIFY] checkEmailVerified: getUser failed', error?.message);
       return { verified: false };
     }
-    console.log('[VERIFY] auth user email_confirmed_at', authUser.email_confirmed_at);
+    diag('[VERIFY] auth user email_confirmed_at', authUser.email_confirmed_at);
     const isVerified = authUser.email_confirmed_at != null;
-    console.log('[VERIFY] checkEmailVerified result', {
+    diag('[VERIFY] checkEmailVerified result', {
       userId: authUser.id,
       email: authUser.email,
       email_confirmed_at: authUser.email_confirmed_at,
@@ -983,17 +997,17 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     });
 
     if (isVerified) {
-      console.log('[VERIFY] User is verified — syncing profile and setting state');
+      diag('[VERIFY] User is verified — syncing profile and setting state');
       // Always sync profile + set state, even if currentUser is null
       // (currentUser is null for unverified users because initialize() blocked them)
       const { profile, providerProfile } = await syncUserProfile(authUser);
-      console.log('[VERIFY] syncUserProfile result', profile);
+      diag('[VERIFY] syncUserProfile result', profile);
       const { data: { session } } = await supabase.auth.getSession();
       const expiresAt = session?.expires_at ? session.expires_at * 1000 : null;
-      console.log('[VERIFY] Setting user state — role:', profile?.role, 'email_verified:', profile?.email_verified, 'accepted_terms_at:', profile?.accepted_terms_at);
+      diag('[VERIFY] Setting user state — role:', profile?.role, 'email_verified:', profile?.email_verified, 'accepted_terms_at:', profile?.accepted_terms_at);
       const needsPasswordChange = profile?.must_change_password === true;
       set({ user: profile, providerProfile, sessionExpiresAt: expiresAt, mustChangePassword: needsPasswordChange });
-      console.log('[VERIFY] State updated via set()');
+      diag('[VERIFY] State updated via set()');
       if (profile) {
         registerPushToken(profile.id).catch((e) => console.error('[AUTH] registerPushToken error:', e instanceof Error ? e.message : String(e)));
         useNotificationStore.getState().subscribeToNotifications(profile.id);
@@ -1010,7 +1024,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   signOut: async () => {
     const { user } = get();
     debugLogger.log('signOut', { file: 'authStore.ts', function: 'signOut', reason: 'manual signOut call', userId: user?.id });
-    console.log('[TRACE][signOut] invoked', { hadUser: !!user });
+    diag('[TRACE][signOut] invoked', { hadUser: !!user });
     if (user) {
       removePushToken(user.id).catch((e) => console.error('[AUTH] removePushToken error:', e instanceof Error ? e.message : String(e)));
     }
@@ -1019,7 +1033,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     resetModerationAlert();
     unsubscribeFromModerationRealtime(get, set);
     set({ user: null, providerProfile: null, sessionExpiresAt: null, emailJustVerified: false, passwordResetMode: false, mustChangePassword: false, currentPassword: null });
-    console.log('[TRACE][signOut] state cleared');
+    diag('[TRACE][signOut] state cleared');
   },
 
   changePassword: async (newPassword: string, currentPassword?: string) => {
@@ -1048,7 +1062,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         notes: 'Staff changed their password on first login',
       });
       // Refresh profile from DB so RootNavigator sees the latest role and must_change_password state
-      console.log('[TRACE][changePassword] Before refresh', {
+      diag('[TRACE][changePassword] Before refresh', {
         role: user.role,
         mustChangePassword: user.must_change_password,
       });
@@ -1061,7 +1075,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         console.error('[AUTH] changePassword: failed to refresh profile', refreshError);
       }
       const updatedUser = refreshedProfile ? (refreshedProfile as User) : { ...user, must_change_password: false };
-      console.log('[TRACE][changePassword] After refresh', {
+      diag('[TRACE][changePassword] After refresh', {
         role: updatedUser.role,
         mustChangePassword: updatedUser.must_change_password,
       });
@@ -1117,7 +1131,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       throw new Error('Staff onboarding is handled separately. Please contact your administrator.');
     }
 
-    console.log('[PROFILE] completeProfileSetup start', {
+    diag('[PROFILE] completeProfileSetup start', {
       userId: user.id,
       role: data.role,
       phone: data.phone,
@@ -1138,7 +1152,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       .eq('id', user.id)
       .select();
 
-    console.log('[PROFILE] Update result', {
+    diag('[PROFILE] Update result', {
       error: updateError?.message ?? null,
       rowsReturned: updatedRows?.length ?? 0,
     });
@@ -1157,7 +1171,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
     // 2. If role is provider, create a draft provider profile so ProviderNavigator works
     if (data.role === 'provider') {
-      console.log('[PROFILE] completeProfileSetup: creating draft provider profile');
+      diag('[PROFILE] completeProfileSetup: creating draft provider profile');
       const { data: providerRows, error: providerError } = await supabase
         .from('providers')
         .upsert({
@@ -1167,7 +1181,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           updated_at: new Date().toISOString(),
         })
         .select();
-      console.log('[PROFILE] Provider upsert result', {
+      diag('[PROFILE] Provider upsert result', {
         error: providerError?.message ?? null,
         rowsReturned: providerRows?.length ?? 0,
       });
@@ -1178,14 +1192,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
 
     // 3. Refresh session and sync user state
-    console.log('[PROFILE] Getting session...');
+    diag('[PROFILE] Getting session...');
     const { data: { session } } = await supabase.auth.getSession();
-    console.log('[PROFILE] Session', session ? 'present' : 'missing');
+    diag('[PROFILE] Session', session ? 'present' : 'missing');
 
     if (session?.user) {
-      console.log('[PROFILE] Syncing profile...');
+      diag('[PROFILE] Syncing profile...');
       const { profile, providerProfile } = await syncUserProfile(session.user);
-      console.log('[PROFILE] syncUserProfile result', {
+      diag('[PROFILE] syncUserProfile result', {
         role: profile?.role,
         accepted_terms_at: profile?.accepted_terms_at,
         email_verified: profile?.email_verified,
@@ -1194,7 +1208,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const expiresAt = session.expires_at ? session.expires_at * 1000 : null;
       const needsPasswordChange = profile?.must_change_password === true;
       set({ user: profile, providerProfile, sessionExpiresAt: expiresAt, mustChangePassword: needsPasswordChange });
-      console.log('[PROFILE] Store updated — RootNavigator should switch to', profile?.role);
+      diag('[PROFILE] Store updated — RootNavigator should switch to', profile?.role);
       if (profile) {
         registerPushToken(profile.id).catch((e) => console.error('[AUTH] registerPushToken error:', e instanceof Error ? e.message : String(e)));
         useNotificationStore.getState().subscribeToNotifications(profile.id);

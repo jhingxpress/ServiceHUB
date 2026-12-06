@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { View, ActivityIndicator, StyleSheet } from 'react-native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { useAuthStore } from '../stores/authStore';
@@ -6,16 +6,30 @@ import { RootStackParamList } from './types';
 import { COLORS } from '../constants/theme';
 import { isStaff } from '../utils/roleUtils';
 import AuthNavigator from './AuthNavigator';
-import CustomerNavigator from './CustomerNavigator';
-import ProviderNavigator from './ProviderNavigator';
-import AdminNavigator from './AdminNavigator';
-import ProfileCompletionScreen from '../screens/auth/ProfileCompletionScreen';
-import EmailVerifiedScreen from '../screens/auth/EmailVerifiedScreen';
-import ResetPasswordScreen from '../screens/auth/ResetPasswordScreen';
-import StaffChangePasswordScreen from '../screens/auth/StaffChangePasswordScreen';
 import { debugLogger } from '../services/debugLogger';
+import { diag } from '../lib/diag';
+
+// Role navigators and post-auth screens are lazily imported so the
+// production web bundle splits them out of the entry chunk — the cold
+// path only ships what Login + session restore need. On native Metro
+// resolves import() inline, so behavior there is unchanged.
+const ProfileCompletionScreen = lazy(() => import('../screens/auth/ProfileCompletionScreen'));
+const CustomerNavigator = lazy(() => import('./CustomerNavigator'));
+const ProviderNavigator = lazy(() => import('./ProviderNavigator'));
+const AdminNavigator = lazy(() => import('./AdminNavigator'));
+const EmailVerifiedScreen = lazy(() => import('../screens/auth/EmailVerifiedScreen'));
+const ResetPasswordScreen = lazy(() => import('../screens/auth/ResetPasswordScreen'));
+const StaffChangePasswordScreen = lazy(() => import('../screens/auth/StaffChangePasswordScreen'));
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
+
+function RootLoading() {
+  return (
+    <View style={styles.loading}>
+      <ActivityIndicator size="large" color={COLORS.primary} />
+    </View>
+  );
+}
 
 function isProfileComplete(user: { accepted_terms_at: string | null; role: string } | null): boolean {
   if (!user) return false;
@@ -31,11 +45,7 @@ export default function RootNavigator() {
   const { user, isInitialized, isAuthenticating, emailJustVerified, passwordResetMode, mustChangePassword } = useAuthStore();
 
   if (!isInitialized || isAuthenticating) {
-    return (
-      <View style={styles.loading}>
-        <ActivityIndicator size="large" color={COLORS.primary} />
-      </View>
-    );
+    return <RootLoading />;
   }
 
   const profileComplete = isProfileComplete(user);
@@ -58,9 +68,9 @@ export default function RootNavigator() {
     storeMustChangePassword: mustChangePassword,
   };
 
-  console.log('[ROOT DECISION]', decision);
+  diag('[ROOT DECISION]', decision);
   debugLogger.log('RootNavigator_decision', decision);
-  console.log('[ROOT DIAGNOSTIC]', {
+  diag('[ROOT DIAGNOSTIC]', {
     role: user?.role,
     must_change_password: user?.must_change_password,
     isStaffRole,
@@ -89,7 +99,7 @@ export default function RootNavigator() {
     screenName = 'AdminNavigator';
   }
 
-  console.log('[ROOT DIAGNOSTIC]', {
+  diag('[ROOT DIAGNOSTIC]', {
     role: user?.role,
     must_change_password: user?.must_change_password,
     isStaffRole,
@@ -98,9 +108,10 @@ export default function RootNavigator() {
   });
 
   debugLogger.log('RootNavigator_screen', { screen: screenName });
-  console.log('[ROOT SCREEN]', screenName);
+  diag('[ROOT SCREEN]', screenName);
 
   return (
+    <Suspense fallback={<RootLoading />}>
     <Stack.Navigator screenOptions={{ headerShown: false }}>
       {passwordResetMode ? (
         <Stack.Screen name="ResetPassword" component={ResetPasswordScreen} />
@@ -122,6 +133,7 @@ export default function RootNavigator() {
         <Stack.Screen name="Admin" component={AdminNavigator} />
       )}
     </Stack.Navigator>
+    </Suspense>
   );
 }
 

@@ -1,4 +1,5 @@
-import { supabase } from '../lib/supabase';
+import { diag } from '../lib/diag';
+import { supabase, isApiBackend } from '../lib/supabase';
 import { debugLogger } from './debugLogger';
 
 export type RateLimitAction =
@@ -20,6 +21,10 @@ export interface SecurityCheckResult {
  * Check if login is rate-limited or account is locked
  */
 export async function checkLoginAllowed(email: string): Promise<SecurityCheckResult> {
+  // Lockout RPC is a no-op stub on the self-hosted API; the call always
+  // fails there (pre-login, no Bearer) and this function fails open anyway.
+  if (isApiBackend) return { allowed: true };
+
   const { data, error } = await supabase.rpc('is_account_locked', { p_email: email });
   if (error) {
     console.error('is_account_locked error:', error);
@@ -41,6 +46,9 @@ export async function logLoginAttempt(
   email: string,
   success: boolean
 ): Promise<void> {
+  // No-op stub on the self-hosted API.
+  if (isApiBackend) return;
+
   try {
     await supabase.rpc('log_login_attempt', {
       p_email: email,
@@ -139,7 +147,7 @@ export async function checkUserStatus(userId: string, caller?: string): Promise<
     .single();
   debugLogger.log('checkUserStatus_after_query', { caller: callerLabel, userId, t: Date.now() });
 
-  console.log('[STATUS CHECK]', {
+  diag('[STATUS CHECK]', {
     userId,
     data,
     error,
@@ -181,7 +189,7 @@ export async function checkUserStatus(userId: string, caller?: string): Promise<
     debugLogger.log('checkUserStatus_suspended', { userId, allowed: false });
     return { allowed: false, error: 'Your account is suspended. Contact support.' };
   }
-  console.log('[MODERATION]', { userId, status: data.status, path: 'checkUserStatus' });
+  diag('[MODERATION]', { userId, status: data.status, path: 'checkUserStatus' });
   if (data.status === 'banned') {
     debugLogger.log('checkUserStatus_banned', { userId, allowed: false });
     return { allowed: false, error: 'Your account has been banned.' };

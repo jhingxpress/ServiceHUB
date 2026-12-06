@@ -1,5 +1,6 @@
-import 'react-native-url-polyfill/auto';
-import React, { useEffect, useRef, useCallback } from 'react';
+import './src/lib/urlPolyfill';
+import { Platform } from 'react-native';
+import React, { useEffect, useRef, useCallback, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import { NavigationContainer, NavigationState } from '@react-navigation/native';
@@ -15,6 +16,25 @@ import {
   Alert,
 } from 'react-native';
 import { useFonts } from 'expo-font';
+
+// Web: react-native's Alert.alert ignores its button specs in the browser,
+// so confirm dialogs (booking accept/reject, destructive actions) could
+// never fire their callbacks. Polyfill with window.alert/confirm; the
+// first non-cancel button becomes the affirmative action.
+if (Platform.OS === 'web') {
+  (Alert as any).alert = (title: string, message?: string, buttons?: any[]) => {
+    const w = globalThis as any;
+    if (!buttons || buttons.length === 0) {
+      w.alert?.(message ? `${title}\n\n${message}` : title);
+      return;
+    }
+    const ok = w.confirm?.(message ? `${title}\n\n${message}` : title);
+    const target = ok
+      ? buttons.find((b) => b.style !== 'cancel') ?? buttons[0]
+      : buttons.find((b) => b.style === 'cancel');
+    target?.onPress?.();
+  };
+}
 import {
   Poppins_400Regular,
   Poppins_500Medium,
@@ -31,14 +51,12 @@ import { useAnnouncementModal } from './src/hooks/useAnnouncementModal';
 import EmailVerificationBanner from './src/components/auth/EmailVerificationBanner';
 import { RecaptchaProvider } from './src/components/recaptcha/RecaptchaV3';
 import { COLORS } from './src/constants/theme';
-import {
-  setupNotificationChannels,
-  addForegroundListener,
-  addTapListener,
-  getLastNotificationResponse,
-} from './src/services/notificationService';
+// notificationService (expo-notifications/expo-device) is native-only; it
+// is loaded via import() inside the effects below so it stays out of the
+// web entry chunk.
 import { navigationRef } from './src/navigation/navigationRef';
 import { supabase } from './src/lib/supabase';
+import { diag } from './src/lib/diag';
 import { debugLogger } from './src/services/debugLogger';
 
 function AnnouncementOverlay() {
@@ -56,7 +74,7 @@ function AnnouncementOverlay() {
 
 async function handleNotificationTap(data: Record<string, unknown>) {
   if (!navigationRef.isReady()) {
-    console.log('[Notifications] Navigation not ready, deferring tap');
+    diag('[Notifications] Navigation not ready, deferring tap');
     return;
   }
 
@@ -66,12 +84,12 @@ async function handleNotificationTap(data: Record<string, unknown>) {
 
   const user = useAuthStore.getState().user;
   if (!user) {
-    console.log('[Notifications] No authenticated user, ignoring tap');
+    diag('[Notifications] No authenticated user, ignoring tap');
     return;
   }
 
   const role = user.role;
-  console.log('[Notifications] Handling tap:', { type, bookingId, role });
+  diag('[Notifications] Handling tap:', { type, bookingId, role });
 
   switch (type) {
     case 'booking_submitted':
@@ -147,7 +165,7 @@ async function handleNotificationTap(data: Record<string, unknown>) {
       break;
 
     default:
-      console.log('[Notifications] Unhandled notification type:', type);
+      diag('[Notifications] Unhandled notification type:', type);
   }
 }
 
@@ -159,15 +177,26 @@ export default function App() {
     Poppins_600SemiBold,
     Poppins_700Bold,
   });
+  // expo-font's web loader races slow font downloads: its internal
+  // timeout can expire before the .ttf files arrive on slow links,
+  // leaving fontsLoaded stuck and the app hidden behind the splash.
+  // Web renders without gating — text falls back to system fonts until
+  // Poppins lands; native keeps the splash-gated wait with a 4s bound.
+  const [fontWaitExpired, setFontWaitExpired] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setFontWaitExpired(true), 4000);
+    return () => clearTimeout(t);
+  }, []);
+  const fontsReady = Platform.OS === 'web' ? true : fontsLoaded || fontWaitExpired;
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const handleNavigationReady = useCallback(() => {
     const initialRoute = navigationRef.current?.getCurrentRoute();
-    console.log('[NAV] Navigation ready — current route:', initialRoute?.name ?? 'unknown', 'params:', initialRoute?.params ?? null);
+    diag('[NAV] Navigation ready — current route:', initialRoute?.name ?? 'unknown', 'params:', initialRoute?.params ?? null);
   }, []);
 
   const handleNavigationStateChange = useCallback((state?: NavigationState) => {
     const currentRoute = navigationRef.current?.getCurrentRoute();
-    console.log('[NAV] State change', {
+    diag('[NAV] State change', {
       routeStack: state?.routes?.map((r) => r.name) ?? [],
       index: state?.index ?? null,
       currentRoute: currentRoute?.name ?? null,
@@ -194,7 +223,7 @@ export default function App() {
         nextAppState === 'active'
       ) {
         debugLogger.log('AppState_active_fired', { prev: appStateRef.current, next: nextAppState, t: Date.now() });
-        console.log('[AppState] background→active — calling validateSession');
+        diag('[AppState] background→active — calling validateSession');
         validateSession();
       }
       appStateRef.current = nextAppState;
@@ -204,47 +233,59 @@ export default function App() {
 
   // 3. Setup Android notification channels on launch (APK requirement)
   useEffect(() => {
-    setupNotificationChannels();
+    if (Platform.OS === 'web') return;
+    import('./src/services/notificationService').then((m) => m.setupNotificationChannels());
   }, []);
 
   // 4. Foreground notification listener
   useEffect(() => {
-    const unsubscribe = addForegroundListener((notification) => {
-      // Foreground alerts are handled by setNotificationHandler;
-      // this listener can be used for analytics or custom in-app UI.
-      const data = notification.request.content.data as Record<string, unknown> | undefined;
-      console.log('[Notifications] Foreground received:', data?.type ?? 'unknown');
+    if (Platform.OS === 'web') return;
+    let unsubscribe: (() => void) | undefined;
+    import('./src/services/notificationService').then((m) => {
+      unsubscribe = m.addForegroundListener((notification) => {
+        // Foreground alerts are handled by setNotificationHandler;
+        // this listener can be used for analytics or custom in-app UI.
+        const data = notification.request.content.data as Record<string, unknown> | undefined;
+        diag('[Notifications] Foreground received:', data?.type ?? 'unknown');
+      });
     });
-    return unsubscribe;
+    return () => unsubscribe?.();
   }, []);
 
   // 5. Notification tap / response listener (foreground + background)
   useEffect(() => {
-    const unsubscribe = addTapListener((response) => {
-      const data = response.notification.request.content.data as Record<string, unknown> | undefined;
-      if (!data) return;
-      handleNotificationTap(data);
+    if (Platform.OS === 'web') return;
+    let unsubscribe: (() => void) | undefined;
+    import('./src/services/notificationService').then((m) => {
+      unsubscribe = m.addTapListener((response) => {
+        const data = response.notification.request.content.data as Record<string, unknown> | undefined;
+        if (!data) return;
+        handleNotificationTap(data);
+      });
     });
-    return unsubscribe;
+    return () => unsubscribe?.();
   }, []);
 
   // 6. Cold-start notification deep-link check
   useEffect(() => {
-    getLastNotificationResponse().then((response) => {
-      if (response) {
-        const data = response.notification.request.content.data as Record<string, unknown> | undefined;
-        if (data) {
-          handleNotificationTap(data);
+    if (Platform.OS === 'web') return;
+    import('./src/services/notificationService').then((m) => {
+      m.getLastNotificationResponse().then((response) => {
+        if (response) {
+          const data = response.notification.request.content.data as Record<string, unknown> | undefined;
+          if (data) {
+            handleNotificationTap(data);
+          }
         }
-      }
+      });
     });
   }, []);
 
   // 7. Deep-link handler for email verification and password reset URLs
   useEffect(() => {
-    console.log('[DEEPLINK] Linking effect mounted');
+    diag('[DEEPLINK] Linking effect mounted');
     const handleUrl = async ({ url }: { url: string }) => {
-      console.log('[DEEPLINK] Received:', url);
+      diag('[DEEPLINK] Received:', url);
 
       // Password reset: com.servicehub.app://reset-password?code=<PKCE_CODE>&type=recovery
       if (url.includes('reset-password')) {
@@ -255,8 +296,8 @@ export default function App() {
           const allParams: Record<string, string> = {};
           parsed.searchParams.forEach((v, k) => { allParams[k] = v; });
           const fragment = url.includes('#') ? url.split('#')[1] : '';
-          console.log('[RESET] Full URL received:', url);
-          console.log('[RESET] URL breakdown:', {
+          diag('[RESET] Full URL received:', url);
+          diag('[RESET] URL breakdown:', {
             scheme: parsed.protocol,
             host: parsed.host,
             pathname: parsed.pathname,
@@ -282,7 +323,7 @@ export default function App() {
           // Case 2 — PKCE flow: code= in query params (supabase-js v2 default)
           const code = parsed.searchParams.get('code');
           if (code) {
-            console.log('[RESET] PKCE code found — calling exchangeCodeForSession');
+            diag('[RESET] PKCE code found — calling exchangeCodeForSession');
             // Set the flag BEFORE exchange so the SIGNED_IN listener (which starts
             // executing synchronously on the same microtask tick) can detect that we
             // are in a recovery flow and skip the email_confirmed_at enforcement that
@@ -298,7 +339,7 @@ export default function App() {
                 [{ text: 'OK' }]
               );
             } else {
-              console.log('[RESET] PKCE session established — ResetPasswordScreen active');
+              diag('[RESET] PKCE session established — ResetPasswordScreen active');
               // Re-assert: bootstrapAuthenticatedUser runs in a deferred setTimeout and
               // may clear passwordResetMode via moderation/status paths before
               // RootNavigator re-renders. Re-setting here guarantees it survives.
@@ -327,7 +368,7 @@ export default function App() {
             parsed.searchParams.get('refresh_token') ?? fragmentParams.get('refresh_token');
 
           if (accessToken && refreshToken) {
-            console.log('[RESET] Implicit flow tokens found — calling setSession');
+            diag('[RESET] Implicit flow tokens found — calling setSession');
             setPasswordResetMode(true);
             const { error: sessionError } = await supabase.auth.setSession({
               access_token: accessToken,
@@ -342,7 +383,7 @@ export default function App() {
                 [{ text: 'OK' }]
               );
             } else {
-              console.log('[RESET] Implicit session established — ResetPasswordScreen active');
+              diag('[RESET] Implicit session established — ResetPasswordScreen active');
               // Re-assert after deferred bootstrap may have cleared the flag
               setPasswordResetMode(true);
               setTimeout(() => {
@@ -375,7 +416,7 @@ export default function App() {
       // PayMongo featured payment return — success
       // com.servicehub.app://featured/success
       if (url.includes('featured/success')) {
-        console.log('[DEEPLINK] featured/success received');
+        diag('[DEEPLINK] featured/success received');
         if (navigationRef.isReady()) {
           navigationRef.navigate('Provider', {
             screen: 'ProviderTabs',
@@ -392,7 +433,7 @@ export default function App() {
       // PayMongo featured payment return — cancel
       // com.servicehub.app://featured/cancel
       if (url.includes('featured/cancel')) {
-        console.log('[DEEPLINK] featured/cancel received');
+        diag('[DEEPLINK] featured/cancel received');
         if (navigationRef.isReady()) {
           navigationRef.navigate('Provider', {
             screen: 'ProviderTabs',
@@ -409,7 +450,7 @@ export default function App() {
       // PayMongo platform fee payment return — success
       // com.servicehub.app://platform-fees/success
       if (url.includes('platform-fees/success')) {
-        console.log('[DEEPLINK] platform-fees/success received');
+        diag('[DEEPLINK] platform-fees/success received');
         if (navigationRef.isReady()) {
           navigationRef.navigate('Provider', { screen: 'PlatformFeeBalance' } as any);
         }
@@ -423,7 +464,7 @@ export default function App() {
       // PayMongo platform fee payment return — cancel
       // com.servicehub.app://platform-fees/cancel
       if (url.includes('platform-fees/cancel')) {
-        console.log('[DEEPLINK] platform-fees/cancel received');
+        diag('[DEEPLINK] platform-fees/cancel received');
         if (navigationRef.isReady()) {
           navigationRef.navigate('Provider', { screen: 'PlatformFeeBalance' } as any);
         }
@@ -440,10 +481,10 @@ export default function App() {
           const fragmentParams = new URLSearchParams(fragment);
 
           debugLogger.log('verify_link_received', { t: Date.now() });
-          console.log('[VERIFY] verify_link_received:', url);
+          diag('[VERIFY] verify_link_received:', url);
 
           // ── Diagnostics — zero behavior change ───────────────────────────────
-          console.log('[VERIFY FULL URL]', url);
+          diag('[VERIFY FULL URL]', url);
           debugLogger.log('verify_full_url', { url });
 
           const _diagCode = parsed.searchParams.get('code');
@@ -452,7 +493,7 @@ export default function App() {
           const _diagRefreshToken =
             parsed.searchParams.get('refresh_token') ?? fragmentParams.get('refresh_token');
 
-          console.log('[VERIFY PARSED]', {
+          diag('[VERIFY PARSED]', {
             code: _diagCode,
             hasAccessToken: !!_diagAccessToken,
             hasRefreshToken: !!_diagRefreshToken,
@@ -468,7 +509,7 @@ export default function App() {
           const _diagFragmentParsedHash = parsed.hash.startsWith('#')
             ? parsed.hash.substring(1)
             : parsed.hash;
-          console.log('[VERIFY FRAGMENT]', {
+          diag('[VERIFY FRAGMENT]', {
             rawSplit: fragment || '(none)',       // url.split('#')[1]
             parsedHash: _diagFragmentParsedHash || '(none)',  // parsed.hash
           });
@@ -482,7 +523,7 @@ export default function App() {
           const code = parsed.searchParams.get('code');
           if (code) {
             debugLogger.log('verify_link_has_code', { t: Date.now() });
-            console.log('[VERIFY] verify_link_has_code — calling exchangeCodeForSession');
+            diag('[VERIFY] verify_link_has_code — calling exchangeCodeForSession');
             debugLogger.log('verify_exchange_start', { flow: 'pkce', t: Date.now() });
             const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
             if (exchangeError) {
@@ -492,7 +533,7 @@ export default function App() {
             }
             debugLogger.log('verify_exchange_success', { flow: 'pkce', t: Date.now() });
             debugLogger.log('verify_session_created', { flow: 'pkce', t: Date.now() });
-            console.log('[VERIFY] verify_session_created (pkce) — SIGNED_IN will bootstrap, signalling EmailVerifiedScreen');
+            diag('[VERIFY] verify_session_created (pkce) — SIGNED_IN will bootstrap, signalling EmailVerifiedScreen');
             setEmailJustVerified(true);
             return;
           }
@@ -504,7 +545,7 @@ export default function App() {
             parsed.searchParams.get('refresh_token') ?? fragmentParams.get('refresh_token');
           if (accessToken && refreshToken) {
             debugLogger.log('verify_link_has_access_token', { t: Date.now() });
-            console.log('[VERIFY] verify_link_has_access_token — calling setSession');
+            diag('[VERIFY] verify_link_has_access_token — calling setSession');
             debugLogger.log('verify_exchange_start', { flow: 'implicit', t: Date.now() });
             const { error: sessionError } = await supabase.auth.setSession({
               access_token: accessToken,
@@ -517,7 +558,7 @@ export default function App() {
             }
             debugLogger.log('verify_exchange_success', { flow: 'implicit', t: Date.now() });
             debugLogger.log('verify_session_created', { flow: 'implicit', t: Date.now() });
-            console.log('[VERIFY] verify_session_created (implicit) — SIGNED_IN will bootstrap, signalling EmailVerifiedScreen');
+            diag('[VERIFY] verify_session_created (implicit) — SIGNED_IN will bootstrap, signalling EmailVerifiedScreen');
             setEmailJustVerified(true);
             return;
           }
@@ -532,34 +573,40 @@ export default function App() {
     };
 
     const sub = Linking.addEventListener('url', (event) => {
-      console.log('[DEEPLINK] Event listener fired with URL:', event.url);
+      diag('[DEEPLINK] Event listener fired with URL:', event.url);
       handleUrl(event);
     });
     Linking.getInitialURL().then((url) => {
       if (url) {
-        console.log('[DEEPLINK] Initial URL present:', url);
+        diag('[DEEPLINK] Initial URL present:', url);
         handleUrl({ url });
       } else {
-        console.log('[DEEPLINK] No initial URL');
+        diag('[DEEPLINK] No initial URL');
       }
     });
 
     return () => {
-      console.log('[DEEPLINK] Linking effect cleanup');
+      diag('[DEEPLINK] Linking effect cleanup');
       sub.remove();
     };
   }, [setEmailJustVerified, setPasswordResetMode]);
 
   // Hide native splash once fonts are ready (auth state is handled inside RootNavigator)
   useEffect(() => {
-    if (fontsLoaded) {
+    if (fontsReady) {
       SplashScreen.hideAsync().catch(() => {});
     }
-  }, [fontsLoaded]);
+  }, [fontsReady]);
 
-  if (!fontsLoaded) {
-    // Return null — native splash screen stays visible
-    return null;
+  if (!fontsReady) {
+    // Lightweight loading state while startup is pending. On native the
+    // splash screen covers this; on web it's the first paint after the
+    // entry bundle executes.
+    return (
+      <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: COLORS.primary }}>
+        <ActivityIndicator size="large" color="#FFFFFF" />
+      </View>
+    );
   }
 
   return (
