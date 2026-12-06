@@ -419,13 +419,13 @@
         }
 
         // ---------- polling (visible-only, backoff on errors) ----------
-        var poll = { t: null, d: 12000, render: null, cached: null, failOnce: null, hasData: false };
+        var poll = { t: null, d: 12000, render: null, cached: null, failOnce: null, hasData: false, seq: 0 };
         function setUnread(n) {
           var el = document.getElementById('unread');
           if (el) el.textContent = n > 0 ? String(n) : '';
         }
         function pollTick() {
-          poll.t = null;
+          var seq = poll.seq;
           if (document.visibilityState !== 'visible') { poll.t = setTimeout(pollTick, 5000); return; }
           var p = apiFetch('/notifications').then(function (r) { setUnread(r.body.unread || 0); });
           if (poll.render) {
@@ -441,9 +441,10 @@
               poll.d = Math.min(poll.d * 2, 60000);
               if (!poll.hasData && poll.failOnce) { var f = poll.failOnce; poll.failOnce = null; fail('Could not load. Check your connection.', f); }
             })
-            .then(function () { poll.t = setTimeout(pollTick, poll.d); });
+            .then(function () { if (seq === poll.seq) poll.t = setTimeout(pollTick, poll.d); });
         }
         function kickPoll() {
+          poll.seq++;
           if (poll.t) clearTimeout(poll.t);
           pollTick();
         }
