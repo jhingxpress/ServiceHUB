@@ -13,11 +13,14 @@ if (!match) {
   throw new Error('prepare-web: no bundle <script src> found in dist/index.html');
 }
 const src = match[1];
+// Release marker: the deploy verify step curls the public URL and greps for
+// this exact SHA, so a stale container fails the workflow.
+const rev = process.env.GITHUB_SHA || '';
 
 const stripped = html.replace(match[0], '');
 const injected = stripped.replace(
   '</head>',
-  `    <script>window.__BUNDLE_SRC__=${JSON.stringify(src)};</script>\n  </head>`
+  `    <script>window.__BUNDLE_SRC__=${JSON.stringify(src)};window.__SH_REV__=${JSON.stringify(rev)};</script>\n  </head>`
 );
 
 if (injected === stripped) {

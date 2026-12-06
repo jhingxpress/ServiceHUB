@@ -159,7 +159,13 @@ jobs:
           grep -qE '^db .*health=healthy' deploy-status.txt || { echo "db not healthy"; exit 1; }
           INDEX=$($SSH curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8090/)
           [ "$INDEX" = 200 ] || { echo "web index got $INDEX, want 200"; exit 1; }
-          echo "verified: web_id=$(cat image-id-web.txt) api_id=$(cat image-id-api.txt) index=$INDEX"
+          # The public HTTPS URL must serve this release: prepare-web.mjs
+          # stamps index.html with __SH_REV__=<sha>, so a stale container
+          # (old image still serving) fails the deploy here.
+          REV=$($SSH "curl -sk -m 15 'https://${VPS_HOST}:8443/' | grep -oE '__SH_REV__=\"[0-9a-f]+\"' | head -1")
+          [ "$REV" = "__SH_REV__=\"$GITHUB_SHA\"" ] \
+            || { echo "public URL serves $REV, want $GITHUB_SHA"; exit 1; }
+          echo "verified: web_id=$(cat image-id-web.txt) api_id=$(cat image-id-api.txt) index=$INDEX rev=$REV"
 
       - name: run API smoke suite on VPS
         env:
