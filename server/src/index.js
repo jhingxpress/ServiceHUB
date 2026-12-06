@@ -358,6 +358,7 @@ fastify.get('/v1/bookings/:id/photos', { preHandler: fastify.auth }, async (req,
 
 // Binary fetch: same booking scope (customer or assigned provider only).
 fastify.get('/v1/photos/:pid', { preHandler: fastify.auth }, async (req, reply) => {
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.pid)) return reply.code(404).send({ error: 'photo not found' });
   const { rows: [p] } = await pool.query(
     `SELECT bp.*, b.customer_id, b.provider_id
        FROM booking_photos bp JOIN bookings b ON b.id = bp.booking_id
