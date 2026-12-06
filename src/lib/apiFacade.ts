@@ -102,6 +102,11 @@ const auth = {
     }
     setSession(null);
     emit('SIGNED_OUT');
+    // On web the signed-out experience is the static login page — a
+    // navigation returns to it (the bundle stays cached for re-entry).
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.location.assign('/');
+    }
     return { error: null };
   },
   async getSession() {

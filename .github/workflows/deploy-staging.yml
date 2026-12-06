@@ -71,6 +71,9 @@ jobs:
       - name: export web bundle
         run: npx expo export --platform web
 
+      - name: defer app bundle behind static login
+        run: node scripts/prepare-web.mjs
+
       - name: no hosted-Supabase calls in bundle
         run: |
           if grep -r "tnxepxdgqaikmnoyubyn.supabase.co" dist/; then
