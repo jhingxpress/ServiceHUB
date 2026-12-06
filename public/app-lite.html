@@ -322,7 +322,7 @@
             render(
               '<a href="#/" style="color:#E31C3D;font-size:13px">‹ Home</a>' +
               '<h1 style="margin-top:8px">My Bookings</h1>' +
-              '<div class="sub">' + rows.length + ' booking' + (rows.length === 1 ? '' : 's') + ' · <a href="#/bookings" style="color:#E31C3D">refresh</a></div>' +
+              '<div class="sub">' + rows.length + ' booking' + (rows.length === 1 ? '' : 's') + ' · <a href="javascript:void 0" id="rf" style="color:#E31C3D">refresh</a></div>' +
               (rows.map(function (b) {
                 var canCancel = ['pending', 'accepted', 'on_the_way', 'arrived'].indexOf(b.status) >= 0;
                 return '<div class="row"><div class="top"><div class="t">' + esc(b.service_title || 'Booking') + '</div>' +
@@ -332,6 +332,7 @@
                   (canCancel ? '<button class="btn ghost sm cancel" data-c="' + b.id + '">Cancel booking</button>' : '') + '</div>';
               }).join('') || '<div class="center">No bookings yet — pick a service from the home page.</div>')
             );
+            document.getElementById('rf').onclick = vBookings;
             app.querySelectorAll('[data-c]').forEach(function (el) {
               el.onclick = function () {
                 if (!confirm('Cancel this booking?')) return;
