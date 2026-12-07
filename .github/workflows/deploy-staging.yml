@@ -260,4 +260,14 @@ jobs:
           SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
           scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -P "$VPS_SSH_PORT" \
             scripts/api-smoke.sh "$VPS_DEPLOY_USER@$VPS_HOST:/tmp/api-smoke.sh"
-          $SSH "bash /tmp/api-smoke.sh"
+          $SSH "bash /tmp/api-smoke.sh" 2>&1 | tee smoke-output.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: upload smoke output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-output
+          path: smoke-output.txt
+          if-no-files-found: ignore
+          retention-days: 7
