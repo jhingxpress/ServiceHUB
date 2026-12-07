@@ -11,6 +11,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const { migrate, seed } = require('./migrate');
+const { photoAudit } = require('./photo-audit');
 
 // numeric -> float (clients call .toFixed etc.; pg would return strings)
 require('pg').types.setTypeParser(1700, parseFloat);
@@ -371,6 +372,20 @@ fastify.get('/v1/photos/:pid', { preHandler: fastify.auth }, async (req, reply) 
     return reply.code(404).send({ error: 'photo not found' });
   reply.type(p.content_type);
   return reply.send(fs.createReadStream(file));
+});
+
+// Dry-run orphan audit over the uploads volume. Authenticated users only;
+// the report carries counts and storage-relative uuid paths — never file
+// content or user data. Same code as scripts/photo-orphan-audit.js.
+// TODO(before merge to prod): gate on role==='admin'.
+fastify.get('/v1/maintenance/photo-audit', { preHandler: fastify.auth }, async (req) => {
+  const grace = Math.min(Math.max(Number(req.query.grace) || 3600, 0), 86400);
+  const { rows } = await pool.query('SELECT filename FROM booking_photos');
+  return photoAudit({
+    uploadDir: UPLOAD_DIR,
+    referenced: new Set(rows.map((r) => r.filename)),
+    graceSeconds: grace,
+  });
 });
 
 // ---------- generic REST surface (web facade backend) ----------

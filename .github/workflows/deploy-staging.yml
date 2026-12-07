@@ -70,6 +70,37 @@ jobs:
           SQL
           N=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM bookings WHERE client_key='k1'")
           [ "$N" = 2 ] || { echo "expected 2 bookings for shared key across customers, got $N"; exit 1; }
+      - name: photo-orphan audit — fixture classification (real pg + temp volume)
+        # Disposable fixtures: a stale file, a fresh (in-flight-looking) file,
+        # and a file matching a booking_photos row. Dry-run must flag only the
+        # stale one and report the missing-metadata case for a row without a file.
+        run: |
+          mkdir -p /tmp/aud/bkid
+          printf 'stale' > /tmp/aud/stale.bin && touch -d '2 days ago' /tmp/aud/stale.bin
+          printf 'fresh' > /tmp/aud/fresh.bin
+          printf 'PNG' > /tmp/aud/bkid/real.png
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO booking_photos(booking_id,filename,content_type,size,sha256,uploaded_by)
+            SELECT b.id,'bkid/real.png','image/png',3,'x',b.customer_id
+            FROM bookings b WHERE b.client_key='k1' LIMIT 1;
+          INSERT INTO booking_photos(booking_id,filename,content_type,size,sha256,uploaded_by)
+            SELECT b.id,'bkid/gone.png','image/png',3,'y',b.customer_id
+            FROM bookings b WHERE b.client_key='k1' LIMIT 1;
+          SQL
+          UPLOAD_DIR=/tmp/aud node server/scripts/photo-orphan-audit.js --grace 3600 --json > /tmp/aud-report.json
+          node -e "
+            const r = require('/tmp/aud-report.json');
+            const assert = require('assert');
+            assert.strictEqual(r.mode, 'dry-run');
+            assert.strictEqual(r.referenced, 1);
+            assert.strictEqual(r.orphans, 1, JSON.stringify(r.orphan_list));
+            assert.strictEqual(r.orphan_list[0].file, 'stale.bin');
+            assert.strictEqual(r.orphans_protected, 1);
+            assert.strictEqual(r.protected_list[0].file, 'fresh.bin');
+            assert.deepStrictEqual(r.missing_list, ['bkid/gone.png']);
+            assert.ok(!r.orphan_list.some(o => o.file.includes('real.png')));
+            console.log('audit fixture classification OK');
+          "
       - name: pre-notifications schema — upgrade preserves rows + read state
         run: |
           psql "$DATABASE_URL" -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO servicehub; GRANT ALL ON SCHEMA public TO public;"
