@@ -160,19 +160,29 @@ ck "dup upload same photo id" "$(curl -s -X POST $B/v1/bookings/$BID/photos -H "
 ck "non-image rejected -> 415" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings/$BID/photos -H "Authorization: Bearer $AT1" -H 'content-type: text/plain' --data-binary 'hello')" 415
 ck "photo list has 1" "$(curl -s $B/v1/bookings/$BID/photos -H "Authorization: Bearer $AT1" | J "['photos'].__len__()")" 1
 
-P "photo orphan audit (dry-run via API)"
-# The deploy identity has no docker access, so the audit runs inside the API
-# process over the mounted volume (same code path as the CLI script).
-AUD=$(curl -s "$B/v1/maintenance/photo-audit?grace=3600" -H "Authorization: Bearer $AT1")
-echo "$AUD" | head -c 400; echo
-ck "audit unauth -> 401" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/maintenance/photo-audit")" 401
-ck "audit mode dry-run" "$(echo "$AUD" | J "['mode']")" dry-run
-ck "audit referenced >=1" "$(echo "$AUD" | J "['referenced'] >= 1")" True
-ck "audit no missing files" "$(echo "$AUD" | J "['referenced_missing_file']")" 0
-ck "audit orphans count int" "$(echo "$AUD" | J "['orphans'] >= 0")" True
-# Referenced files survive untouched (dry-run deletes nothing); the photo
-# uploaded above is still fetchable after the audit ran.
-ck "real photo still fetchable post-audit" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$PID -H "Authorization: Bearer $AT1")" 200
+P "photo audit route closed"
+# The dry-run audit is an operator CLI (scripts/photo-orphan-audit.js) —
+# it must not be reachable through the public API for any role.
+ck "audit route unauth -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/maintenance/photo-audit")" 404
+ck "audit route customer -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/maintenance/photo-audit" -H "Authorization: Bearer $AT1")" 404
+ck "audit route provider -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/maintenance/photo-audit" -H "Authorization: Bearer $AT2")" 404
+
+P "booking chat"
+CHAT_KEY="smoke-chat-$(date +%s)-$RANDOM"
+CM=$(curl -s -X POST $B/v1/bookings/$BID/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"content\":\"smoke hello\",\"client_key\":\"$CHAT_KEY\"}")
+MID=$(echo "$CM" | J "['message']['id']")
+ck "chat send -> 201" "$([ -n "$MID" ] && [ "$MID" != None ] && echo yes)" yes
+ck "chat replay same key -> same id" "$(curl -s -X POST $B/v1/bookings/$BID/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"content\":\"smoke hello\",\"client_key\":\"$CHAT_KEY\"}" | J "['message']['id']")" "$MID"
+ck "chat same key diff content -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings/$BID/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"content\":\"different\",\"client_key\":\"$CHAT_KEY\"}")" 409
+ck "provider sees message" "$(curl -s $B/v1/bookings/$BID/messages -H "Authorization: Bearer $AT2" | grep -c 'smoke hello')" 1
+ck "provider replies -> 201" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings/$BID/messages -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"content":"provider reply"}')" 201
+ck "customer2 cannot list -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$BID/messages -H "Authorization: Bearer $AT3")" 404
+ck "provider2 cannot send -> 404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings/$BID/messages -H "Authorization: Bearer $ATP2" -H 'content-type: application/json' -d '{"content":"x"}')" 404
+ck "mark read" "$(curl -s -X POST $B/v1/bookings/$BID/messages/read -H "Authorization: Bearer $AT1" | J "['marked'] >= 0")" True
+# Chat is closed for bookings without an engaged provider (pending/rejected).
+NB2ID=$(echo "$NB2" | J "['booking']['id']")
+ck "pending booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$NB2ID/messages -H "Authorization: Bearer $AT1")" 403
+ck "rejected booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$BID2/messages -H "Authorization: Bearer $AT1")" 403
 
 echo "=== RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

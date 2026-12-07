@@ -11,7 +11,6 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const { migrate, seed } = require('./migrate');
-const { photoAudit } = require('./photo-audit');
 
 // numeric -> float (clients call .toFixed etc.; pg would return strings)
 require('pg').types.setTypeParser(1700, parseFloat);
@@ -374,18 +373,108 @@ fastify.get('/v1/photos/:pid', { preHandler: fastify.auth }, async (req, reply) 
   return reply.send(fs.createReadStream(file));
 });
 
-// Dry-run orphan audit over the uploads volume. Authenticated users only;
-// the report carries counts and storage-relative uuid paths — never file
-// content or user data. Same code as scripts/photo-orphan-audit.js.
-// TODO(before merge to prod): gate on role==='admin'.
-fastify.get('/v1/maintenance/photo-audit', { preHandler: fastify.auth }, async (req) => {
-  const grace = Math.min(Math.max(Number(req.query.grace) || 3600, 0), 86400);
-  const { rows } = await pool.query('SELECT filename FROM booking_photos');
-  return photoAudit({
-    uploadDir: UPLOAD_DIR,
-    referenced: new Set(rows.map((r) => r.filename)),
-    graceSeconds: grace,
-  });
+// ---------- booking chat (text-only) ----------
+// Mirrors the app's chat rules: threads live for bookings where a provider is
+// engaged — accepted through completed (Expo's list also covers the
+// on_the_way/arrived transitions between them). Unrelated users get 404 via
+// loadBookingAuthorized — no existence leak.
+const CHAT_STATUSES = new Set(['accepted', 'on_the_way', 'arrived', 'in_progress', 'completed']);
+const msgRow = (m) => ({ id: m.id, booking_id: m.booking_id, sender_id: m.sender_id,
+  receiver_id: m.receiver_id, content: m.content, is_read: m.is_read, created_at: m.created_at });
+
+async function loadChatBooking(id, user, reply) {
+  const b = await loadBookingAuthorized(id, user);
+  if (!b) { reply.code(404).send({ error: 'booking not found' }); return null; }
+  if (!CHAT_STATUSES.has(b.status)) {
+    reply.code(403).send({ error: 'messaging closed for this booking' });
+    return null;
+  }
+  return b;
+}
+
+// Recent history on open (?limit), older pages (?before=<msg id>), and new
+// messages while visible (?after=<msg id>) — cursor-stable via (created_at,id).
+fastify.get('/v1/bookings/:id/messages', { preHandler: fastify.auth }, async (req, reply) => {
+  const b = await loadChatBooking(req.params.id, req.user, reply);
+  if (!b) return;
+  const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 100);
+  const { before, after } = req.query;
+  let rows, has_more = false;
+  if (after) {
+    const { rows: [c] } = await pool.query(
+      'SELECT created_at FROM messages WHERE id=$1 AND booking_id=$2', [after, b.id]);
+    ({ rows } = c ? await pool.query(
+      `SELECT * FROM messages WHERE booking_id=$1 AND (created_at,id) > ($2,$3::uuid)
+       ORDER BY created_at, id LIMIT $4`, [b.id, c.created_at, after, limit]) : { rows: [] });
+  } else {
+    const { rows: [c] } = before ? await pool.query(
+      'SELECT created_at FROM messages WHERE id=$1 AND booking_id=$2', [before, b.id]) : { rows: [null] };
+    if (before && !c) return reply.code(400).send({ error: 'bad before cursor' });
+    ({ rows } = await pool.query(
+      `SELECT * FROM messages WHERE booking_id=$1 ${before ? 'AND (created_at,id) < ($2,$3::uuid)' : ''}
+       ORDER BY created_at DESC, id DESC LIMIT $4`,
+      before ? [b.id, c.created_at, before, limit + 1] : [b.id, null, null, limit + 1]));
+    has_more = rows.length > limit;
+    rows = rows.slice(0, limit).reverse();
+  }
+  return { messages: rows.map(msgRow), has_more };
+});
+
+// Send: dedupe on (booking_id, sender_id, client_key) — a retried send after
+// a lost response returns the same message; a reused key with different
+// content is a conflict. The receiver's notification is in the same txn, so
+// a replay can never double-notify.
+fastify.post('/v1/bookings/:id/messages', { preHandler: fastify.auth }, async (req, reply) => {
+  const b = await loadChatBooking(req.params.id, req.user, reply);
+  if (!b) return;
+  const { content, client_key } = req.body || {};
+  const text = typeof content === 'string' ? content.trim() : '';
+  if (!text || text.length > 2000)
+    return reply.code(400).send({ error: 'message must be 1-2000 characters' });
+  const receiver = req.user.sub === b.customer_id ? b.provider_id : b.customer_id;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [m] } = await client.query(
+      `INSERT INTO messages(booking_id,sender_id,receiver_id,content,message_type,client_key)
+       VALUES($1,$2,$3,$4,'text',$5)
+       ON CONFLICT (booking_id,sender_id,client_key) WHERE client_key IS NOT NULL DO NOTHING
+       RETURNING *`, [b.id, req.user.sub, receiver, text, client_key || null]);
+    if (!m) {
+      const { rows: [existing] } = await client.query(
+        'SELECT * FROM messages WHERE booking_id=$1 AND sender_id=$2 AND client_key=$3',
+        [b.id, req.user.sub, client_key]);
+      await client.query('COMMIT');
+      if (!existing) return reply.code(409).send({ error: 'client_key already in use' });
+      if ((existing.content || '') !== text)
+        return reply.code(409).send({ error: 'client_key reused with different content' });
+      return reply.code(200).send({ message: msgRow(existing) });
+    }
+    await client.query(
+      `INSERT INTO notifications(user_id,booking_id,type,title,body)
+       VALUES($1,$2,'chat_message',$3,$4)`,
+      [receiver, b.id, `Message from ${req.user.name || 'the other party'}`,
+       text.slice(0, 120)]);
+    await client.query('COMMIT');
+    return reply.code(201).send({ message: msgRow(m) });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally { client.release(); }
+});
+
+// Mark the caller's incoming messages (and matching chat notifications) read.
+fastify.post('/v1/bookings/:id/messages/read', { preHandler: fastify.auth }, async (req, reply) => {
+  const b = await loadChatBooking(req.params.id, req.user, reply);
+  if (!b) return;
+  const { rowCount } = await pool.query(
+    'UPDATE messages SET is_read=true WHERE booking_id=$1 AND receiver_id=$2 AND NOT is_read',
+    [b.id, req.user.sub]);
+  await pool.query(
+    `UPDATE notifications SET is_read=true
+     WHERE user_id=$1 AND type='chat_message' AND booking_id=$2 AND NOT is_read`,
+    [req.user.sub, b.id]);
+  return { marked: rowCount };
 });
 
 // ---------- generic REST surface (web facade backend) ----------
