@@ -406,14 +406,19 @@ fastify.get('/v1/bookings/:id/messages', { preHandler: fastify.auth }, async (re
     ({ rows } = c ? await pool.query(
       `SELECT * FROM messages WHERE booking_id=$1 AND (created_at,id) > ($2,$3::uuid)
        ORDER BY created_at, id LIMIT $4`, [b.id, c.created_at, after, limit]) : { rows: [] });
-  } else {
-    const { rows: [c] } = before ? await pool.query(
-      'SELECT created_at FROM messages WHERE id=$1 AND booking_id=$2', [before, b.id]) : { rows: [null] };
-    if (before && !c) return reply.code(400).send({ error: 'bad before cursor' });
+  } else if (before) {
+    const { rows: [c] } = await pool.query(
+      'SELECT created_at FROM messages WHERE id=$1 AND booking_id=$2', [before, b.id]);
+    if (!c) return reply.code(400).send({ error: 'bad before cursor' });
     ({ rows } = await pool.query(
-      `SELECT * FROM messages WHERE booking_id=$1 ${before ? 'AND (created_at,id) < ($2,$3::uuid)' : ''}
-       ORDER BY created_at DESC, id DESC LIMIT $4`,
-      before ? [b.id, c.created_at, before, limit + 1] : [b.id, null, null, limit + 1]));
+      `SELECT * FROM messages WHERE booking_id=$1 AND (created_at,id) < ($2,$3::uuid)
+       ORDER BY created_at DESC, id DESC LIMIT $4`, [b.id, c.created_at, before, limit + 1]));
+    has_more = rows.length > limit;
+    rows = rows.slice(0, limit).reverse();
+  } else {
+    ({ rows } = await pool.query(
+      `SELECT * FROM messages WHERE booking_id=$1
+       ORDER BY created_at DESC, id DESC LIMIT $2`, [b.id, limit + 1]));
     has_more = rows.length > limit;
     rows = rows.slice(0, limit).reverse();
   }
