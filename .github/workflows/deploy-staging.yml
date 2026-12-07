@@ -271,3 +271,15 @@ jobs:
           path: smoke-output.txt
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: surface smoke failures as annotations
+        # Job logs need repo sign-in; check-run annotations are readable on a
+        # public repo. Surface FAIL lines + tail so failures are diagnosable.
+        if: failure()
+        run: |
+          grep '^FAIL' smoke-output.txt 2>/dev/null | head -8 | while IFS= read -r l; do
+            echo "::error::$l"
+          done
+          tail -3 smoke-output.txt 2>/dev/null | while IFS= read -r l; do
+            echo "::notice::$l"
+          done
