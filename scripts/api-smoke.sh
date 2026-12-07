@@ -146,5 +146,36 @@ ck "same key + different details -> 409" "$(curl -s -o /dev/null -w '%{http_code
 # Same payload again is still a valid replay, not a conflict.
 ck "same key + same details -> 200 replay" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IDEM_BODY")" 200
 
+P "photo upload + fetch roundtrip"
+printf 'x\x89PNG\r\n\x1a\nsmokepng' > "$IDEM_DIR/s.png"
+PH=$(curl -s -X POST $B/v1/bookings/$BID/photos -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png")
+PID=$(echo "$PH" | J "['photo']['id']")
+ck "photo uploaded 201" "$([ -n "$PID" ] && [ "$PID" != None ] && echo yes)" yes
+ck "photo fetchable" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$PID -H "Authorization: Bearer $AT1")" 200
+ck "provider can fetch photo" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$PID -H "Authorization: Bearer $AT2")" 200
+ck "provider2 cannot fetch photo -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$PID -H "Authorization: Bearer $ATP2")" 404
+ck "dup upload same photo id" "$(curl -s -X POST $B/v1/bookings/$BID/photos -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png" | J "['photo']['id']")" "$PID"
+ck "non-image rejected -> 415" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings/$BID/photos -H "Authorization: Bearer $AT1" -H 'content-type: text/plain' --data-binary 'hello')" 415
+ck "photo list has 1" "$(curl -s $B/v1/bookings/$BID/photos -H "Authorization: Bearer $AT1" | J "['photos'].__len__()")" 1
+
+P "photo orphan audit (dry-run, disposable fixtures)"
+# Fixture files inside the uploads volume: one stale (protected by nothing)
+# and one fresh (protected by the grace window as a potential in-flight
+# upload). The audit must flag only the stale one — and must never delete.
+ck "docker exec reachable" "$(docker exec servicehub-api echo ok 2>/dev/null)" ok
+docker exec servicehub-api sh -c 'mkdir -p /var/lib/servicehub-uploads/.audit-fixture \
+  && echo stale-orphan > /var/lib/servicehub-uploads/.audit-fixture/stale.bin \
+  && touch -t 202001010000.00 /var/lib/servicehub-uploads/.audit-fixture/stale.bin \
+  && echo fresh-orphan > /var/lib/servicehub-uploads/.audit-fixture/fresh.bin'
+AUD=$(docker exec servicehub-api node scripts/photo-orphan-audit.js --grace 3600 2>&1)
+echo "$AUD"
+ck "audit ran (dry-run marker)" "$(echo "$AUD" | grep -c 'DRY-RUN')" 1
+ck "stale fixture flagged orphan" "$(echo "$AUD" | grep -c 'orphan   .audit-fixture/stale.bin')" 1
+ck "fresh fixture grace-protected" "$(echo "$AUD" | grep -c 'recent   .audit-fixture/fresh.bin')" 1
+ck "referenced photos counted >=1" "$(echo "$AUD" | grep -oE 'referenced=[0-9]+' | cut -d= -f2 | awk 'NR==1{print ($1>=1)?1:0}')" 1
+# Referenced files survive untouched (dry-run); the photo uploaded above is
+# still fetchable after the audit ran.
+ck "real photo still fetchable post-audit" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$PID -H "Authorization: Bearer $AT1")" 200
+
 echo "=== RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
