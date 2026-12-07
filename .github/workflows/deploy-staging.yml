@@ -48,6 +48,28 @@ jobs:
           done
           kill $(cat api.pid) 2>/dev/null || true
           [ -n "$ok" ] || { echo "API did not reach healthz on fresh DB"; exit 1; }
+      - name: client_key scope — same key, two customers, both insert (DB-level)
+        # Exercises the exact ON CONFLICT clause POST /v1/bookings uses.
+        # Per-customer index: C1 replay is a no-op, C2 with the same key must
+        # still insert — the old global index would wrongly block C2.
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO users(email,password_hash,full_name,role)
+            VALUES('c1@t','x','C1','customer'),('c2@t','x','C2','customer'),('p@t','x','P','provider');
+          INSERT INTO providers(id,business_name) SELECT id,'P' FROM users WHERE email='p@t';
+          INSERT INTO services(provider_id,name,price) SELECT id,'S',100 FROM providers;
+          INSERT INTO bookings(customer_id,provider_id,service_id,address,client_key)
+            SELECT u.id, s.provider_id, s.id, '1 St', 'k1' FROM users u, services s WHERE u.email='c1@t'
+            ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING;
+          INSERT INTO bookings(customer_id,provider_id,service_id,address,client_key)
+            SELECT u.id, s.provider_id, s.id, '1 St', 'k1' FROM users u, services s WHERE u.email='c1@t'
+            ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING;
+          INSERT INTO bookings(customer_id,provider_id,service_id,address,client_key)
+            SELECT u.id, s.provider_id, s.id, '1 St', 'k1' FROM users u, services s WHERE u.email='c2@t'
+            ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING;
+          SQL
+          N=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM bookings WHERE client_key='k1'")
+          [ "$N" = 2 ] || { echo "expected 2 bookings for shared key across customers, got $N"; exit 1; }
       - name: pre-notifications schema — upgrade preserves rows + read state
         run: |
           psql "$DATABASE_URL" -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO servicehub; GRANT ALL ON SCHEMA public TO public;"
@@ -62,8 +84,12 @@ jobs:
           U=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM notifications WHERE is_read=false AND title='old-unread'")
           B=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM information_schema.columns WHERE table_name='notifications' AND column_name='booking_id'")
           K=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM information_schema.columns WHERE table_name='bookings' AND column_name='client_key'")
-          [ "$R" = 1 ] && [ "$U" = 1 ] && [ "$B" = 1 ] && [ "$K" = 1 ] \
-            || { echo "upgrade check failed: read=$R unread=$U booking_id=$B client_key=$K"; exit 1; }
+          # 005: per-customer key scope — composite partial index must replace
+          # the old global one (cross-customer key reuse must not collide).
+          KI=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM pg_indexes WHERE indexname='ux_bookings_customer_client_key'")
+          KO=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM pg_indexes WHERE indexname='ux_bookings_client_key'")
+          [ "$R" = 1 ] && [ "$U" = 1 ] && [ "$B" = 1 ] && [ "$K" = 1 ] && [ "$KI" = 1 ] && [ "$KO" = 0 ] \
+            || { echo "upgrade check failed: read=$R unread=$U booking_id=$B client_key=$K cidx=$KI oidx=$KO"; exit 1; }
           node server/src/index.js & echo $! > api.pid
           ok=""; for i in $(seq 1 30); do
             curl -sf http://127.0.0.1:8089/healthz && { ok=1; break; } || sleep 1
@@ -235,3 +261,26 @@ jobs:
           scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -P "$VPS_SSH_PORT" \
             scripts/api-smoke.sh "$VPS_DEPLOY_USER@$VPS_HOST:/tmp/api-smoke.sh"
           $SSH "bash /tmp/api-smoke.sh"
+
+      - name: photo-orphan audit dry-run on VPS
+        # Disposable fixtures inside the uploads volume: one stale (old mtime)
+        # + one fresh (in-flight-looking). The audit must flag only the stale
+        # one. DRY-RUN: nothing is ever deleted — fixtures stay for review.
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
+          $SSH "docker exec servicehub-api sh -c \
+            'mkdir -p /var/lib/servicehub-uploads/.audit-fixture && \
+             echo stale-orphan > /var/lib/servicehub-uploads/.audit-fixture/stale.bin && \
+             touch -t 202001010000.00 /var/lib/servicehub-uploads/.audit-fixture/stale.bin && \
+             echo fresh-orphan > /var/lib/servicehub-uploads/.audit-fixture/fresh.bin'"
+          OUT=$($SSH "docker exec servicehub-api node scripts/photo-orphan-audit.js --grace 3600")
+          echo "$OUT"
+          echo "$OUT" | grep -q 'DRY-RUN' || { echo "audit output missing dry-run marker"; exit 1; }
+          echo "$OUT" | grep -q 'orphan   .audit-fixture/stale.bin' || { echo "stale fixture not flagged as orphan"; exit 1; }
+          echo "$OUT" | grep -q 'recent   .audit-fixture/fresh.bin' || { echo "fresh fixture not protected by grace"; exit 1; }
+          REF=$(echo "$OUT" | grep -oE 'referenced=[0-9]+' | cut -d= -f2)
+          [ "${REF:-0}" -ge 1 ] || { echo "no referenced photos counted — audit may be blind"; exit 1; }

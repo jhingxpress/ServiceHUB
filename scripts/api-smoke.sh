@@ -132,8 +132,16 @@ NB1=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content
 ck "new keyed booking distinct" "$(echo "$NB1" | J "['booking']['id'] != '$ID1'")" True
 NB2=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-19T11:00:00Z\",\"address\":\"6 New St\"}")
 ck "unkeyed booking still works" "$(echo "$NB2" | J "['booking']['status']")" pending
-# Keys are scoped to the signer and cannot be recycled for a different payload.
-ck "customer2 reuse of key -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT3" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-20T10:00:00Z\",\"address\":\"Other St\",\"client_key\":\"$KEY\"}")" 409
+# Keys are scoped per customer: another customer reusing the same key with
+# identical details gets their OWN booking + provider notification, not a 409.
+XC=$(curl -s -X POST $B/v1/bookings -H "Authorization: Bearer $AT3" -H 'content-type: application/json' -d "$IDEM_BODY")
+XID=$(echo "$XC" | J "['booking']['id']")
+ck "customer2 same key + same details -> own booking" "$([ -n "$XID" ] && [ "$XID" != None ] && [ "$XID" != "$ID1" ] && echo yes)" yes
+ck "customer2 own-booking status pending" "$(echo "$XC" | J "['booking']['status']")" pending
+ck "customer2 booking gets provider notification" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$XID' and n['type']=='booking_created'))")" 1
+# Same-customer replay is still idempotent; changed payload is still a 409.
+ck "customer2 replay returns own booking" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT3" -H 'content-type: application/json' -d "$IDEM_BODY")" 200
+ck "customer2 same key + changed details -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT3" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-20T10:00:00Z\",\"address\":\"Other St\",\"client_key\":\"$KEY\"}")" 409
 ck "same key + different details -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"service_id\":\"$SVC\",\"scheduled_at\":\"2026-01-21T10:00:00Z\",\"address\":\"Different Addr\",\"client_key\":\"$KEY\"}")" 409
 # Same payload again is still a valid replay, not a conflict.
 ck "same key + same details -> 200 replay" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IDEM_BODY")" 200

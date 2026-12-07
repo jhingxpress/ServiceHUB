@@ -153,7 +153,7 @@ fastify.post('/v1/bookings', { preHandler: fastify.auth }, async (req, reply) =>
     const { rows: [b] } = await client.query(
       `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price,client_key)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-       ON CONFLICT (client_key) WHERE client_key IS NOT NULL DO NOTHING
+       ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING
        RETURNING id`,
       [req.user.sub, svc.provider_id, service_id, scheduled_at || null, address || '', notes || '', svc.price,
        client_key || null]);
@@ -168,7 +168,8 @@ fastify.post('/v1/bookings', { preHandler: fastify.auth }, async (req, reply) =>
       if (!existing) return reply.code(409).send({ error: 'client_key already in use' });
       const sameSchedule = !scheduled_at || !existing.scheduled_at
         || new Date(scheduled_at).toISOString() === new Date(existing.scheduled_at).toISOString();
-      if (existing.service_id !== service_id || (existing.address || '') !== (address || '') || !sameSchedule)
+      if (existing.service_id !== service_id || (existing.address || '') !== (address || '')
+        || (existing.notes || '') !== (notes || '') || !sameSchedule)
         return reply.code(409).send({ error: 'client_key reused with different booking' });
       const { rows: [full] } = await pool.query(`${BOOKING_SELECT} WHERE b.id=$1`, [existing.id]);
       return reply.code(200).send({ booking: full });
