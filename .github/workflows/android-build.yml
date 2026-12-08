@@ -1,0 +1,33 @@
+name: android-build
+
+# Gradle smoke build of the prebuilt android/ project. Independent of the
+# staging deploy: a failure here informs review but does not gate it.
+# iOS has no ios/ directory in this repo — it is verified by typecheck only.
+on:
+  push:
+    branches: [web-preview-support]
+  workflow_dispatch:
+
+jobs:
+  assembleDebug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Browser-embeddable anon credentials only — same values as ci.yml.
+      EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
+      EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: install (committed lockfile)
+        run: npm ci
+      - name: assembleDebug
+        working-directory: android
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
