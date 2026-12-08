@@ -64,13 +64,31 @@ async function ensureFresh(): Promise<boolean> {
   return refresh();
 }
 
+// Another tab can rotate the refresh token first — adopt whatever is in
+// storage instead of racing it and logging every tab out.
+function adoptStoredSession(): boolean {
+  try {
+    const raw = store.getItem(STORE_KEY);
+    const stored = raw ? JSON.parse(raw) : null;
+    if (stored?.refresh_token && stored.refresh_token !== session?.refresh_token) {
+      session = stored;
+      return true;
+    }
+  } catch { /* malformed storage — treat as absent */ }
+  return false;
+}
+
 async function refresh(): Promise<boolean> {
+  if (adoptStoredSession()) return true;
   if (!session?.refresh_token) return false;
   const { status, body } = await api('/auth/refresh', {
     method: 'POST',
     body: JSON.stringify({ refresh_token: session.refresh_token }),
   }, false);
-  if (status !== 200) { setSession(null); emit('SIGNED_OUT'); return false; }
+  if (status !== 200) {
+    if (adoptStoredSession()) return true;
+    setSession(null); emit('SIGNED_OUT'); return false;
+  }
   setSession({
     access_token: body.access_token,
     refresh_token: body.refresh_token,
