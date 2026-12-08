@@ -168,11 +168,15 @@ const rowCache = new Map<string, any[]>();
 const rowCacheAt = new Map<string, number>();
 const rowInflight = new Map<string, Promise<any[]>>();
 const ROW_TTL_MS = 8000;
+// Tables that change underneath us between renders (realtime is a stub on
+// this backend) must never be served from the row cache.
+const NO_ROW_CACHE = new Set(['messages']);
 async function rowsFor(table: string): Promise<any[]> {
   if (!(await ensureFresh())) return [];
   // Short-TTL dedupe: a screen that issues several selects over the same
   // table in one render pass makes one HTTP request, not N.
-  if (Date.now() - (rowCacheAt.get(table) || 0) < ROW_TTL_MS) return cached(table);
+  if (!NO_ROW_CACHE.has(table) &&
+      Date.now() - (rowCacheAt.get(table) || 0) < ROW_TTL_MS) return cached(table);
   if (rowInflight.has(table)) return rowInflight.get(table)!;
   const p = api(`/rest/${table}`).then(({ body }) => {
     const rows = body.rows || [];

@@ -18,11 +18,12 @@ Legend: ✅ works on VPS · ⚠️ degraded/stubbed · ❌ broken on web · 🚫
 | `from('notifications').update({is_read})` | ✅ caller-scoped, eq/type + data->>booking_id filters |
 | `from('messages').insert` | ✅ sender forced to caller, receiver derived, chat_message notification in txn |
 | `rpc('mark_messages_read')` | ✅ implemented |
-| `rpc` (all others: refresh_provider_score, refresh_provider_checklist, get_provider_fee_balance, get_provider_conversations, is_staff_email, is_account_locked, log_login_attempt, log_registration_attempt, is_registration_rate_limited, admin_*) | ⚠️ `{}` stub — screens render defaults |
+| `rpc('get_provider_conversations')` | ✅ implemented — thread list w/ last message + unread count |
+| `rpc` (all others: refresh_provider_score, refresh_provider_checklist, get_provider_fee_balance, is_staff_email, is_account_locked, log_login_attempt, log_registration_attempt, is_registration_rate_limited, admin_*) | ⚠️ `{}` stub — screens render defaults |
 | `storage.from(*).upload/getPublicUrl` | ✅ → `/v1/uploads` + `?k=` capability URLs |
 | `storage.createSignedUrl` | ⚠️ works for same-session uploads and stored capability URLs; foreign paths return empty (chat-media images degrade) |
 | `storage.download / .remove` | ⚠️ stub |
-| `channel()` realtime | ⚠️ no-op — **no live updates** anywhere; screens refetch on focus only |
+| `channel()` realtime | ⚠️ no-op — **no live updates**; screens refetch on focus; ChatRoom polls newest-row every 4s while open (web only, native keeps realtime) |
 | `functions.invoke` | ❌ all fail: verify-recaptcha, create-staff, reset-staff-password, notify-featured-approved, create-*-checkout (tips, platform fee, featured) |
 | `auth.signInWithPassword / getSession / refreshSession / signOut / getUser` | ✅ (static login page writes the facade session contract) |
 | `auth.signUp / signInWithOAuth / resetPasswordForEmail / updateUser / resend / exchangeCodeForSession` | ❌ disabled on web backend |
@@ -37,7 +38,7 @@ Legend: ✅ works on VPS · ⚠️ degraded/stubbed · ❌ broken on web · 🚫
 | Browse home/services/categories (HomeScreen, SearchScreen, AllCategoriesScreen, CategoryListScreen, ProviderListScreen) | ✅ | catalog tables whitelisted |
 | Book with photo (BookingScreen) | ✅ | upload → `/v1/uploads`; `?k=` URL in photo_urls; claimed at insert |
 | Booking detail / history | ✅ | realtime badge ⚠️ (no channel) — refetch on focus |
-| Chat (ChatRoomScreen/ChatListScreen) | ✅ text | mark-read via rpc; ⚠️ no live messages (channel stub); ⚠️ image msgs only render for same-session uploads |
+| Chat (ChatRoomScreen/ChatListScreen) | ✅ text | mark-read via rpc; web polls 4s in-room; ⚠️ image msgs only render for same-session uploads |
 | Notifications (NotificationCenterScreen) | ✅ | |
 | Reviews, favorites, saved locations | ✅ | owner-scoped writes |
 | Saved map/discovery (MapDiscovery/MapboxDiscovery, LiveTracking) | ⚠️ | maps shimmed (`react-native-maps.web`); provider_live_locations 🚫 |
@@ -51,7 +52,7 @@ Legend: ✅ works on VPS · ⚠️ degraded/stubbed · ❌ broken on web · 🚫
 | Booking requests/jobs (BookingRequestsScreen, ActiveJobsScreen) | ✅ | no realtime — focus refetch only |
 | Job status transitions (ProviderBookingDetailScreen) | ✅ | accept→reject→on_the_way→arrived→in_progress→completed all preserved; notification in txn; client's own createNotification dedupes |
 | View booking photo | ✅ | `?k=` URL from photo_urls |
-| Provider messages (ProviderMessagesScreen) | ⚠️ | rpc get_provider_conversations → stub → **inbox empty**; chat room itself works if opened directly |
+| Provider messages (ProviderMessagesScreen) | ✅ | get_provider_conversations returns threads w/ unread counts; inbox refreshes on focus (no realtime) |
 | Services CRUD (AddService, ManageServices, ServiceOptions, AddService storage) | ⚠️ | service_images table exists but services insert is not in INSERT whitelist → writes 403; reads OK |
 | Earnings/analytics (Earnings, EarningsSummary, HistoricalAnalytics, ProviderAnalytics) | ⚠️ | provider_analytics/provider_stats 🚫; provider_performance/score/checklist rows OK; refresh rpcs stubbed |
 | Platform fees (PlatformFeeBalanceScreen) | ❌ | rpc stub + checkout invoke fails |

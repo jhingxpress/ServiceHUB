@@ -208,6 +208,10 @@ ck "provider replies -> 201" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $
 ck "customer2 cannot list -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$BID/messages -H "Authorization: Bearer $AT3")" 404
 ck "provider2 cannot send -> 404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/bookings/$BID/messages -H "Authorization: Bearer $ATP2" -H 'content-type: application/json' -d '{"content":"x"}')" 404
 ck "mark read" "$(curl -s -X POST $B/v1/bookings/$BID/messages/read -H "Authorization: Bearer $AT1" | J "['marked'] >= 0")" True
+# ProviderMessagesScreen's thread list (original app rpc).
+CONV=$(curl -s -X POST $B/v1/rpc/get_provider_conversations -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d "{\"p_provider_id\":\"$PROV\"}")
+ck "rpc get_provider_conversations has thread" "$(echo "$CONV" | python3 -c "import sys,json;d=json.load(sys.stdin);print(any(r.get('booking_id')=='$BID' for r in d if isinstance(r,dict)))")" True
+ck "rpc get_provider_conversations forbidden for others" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rpc/get_provider_conversations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"p_provider_id\":\"$PROV\"}")" 403
 # Chat is closed for bookings without an engaged provider (pending/rejected).
 NB2ID=$(echo "$NB2" | J "['booking']['id']")
 ck "pending booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$NB2ID/messages -H "Authorization: Bearer $AT1")" 403

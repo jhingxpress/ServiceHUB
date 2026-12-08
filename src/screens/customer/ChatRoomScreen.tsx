@@ -21,7 +21,7 @@ import { isYesterday } from 'date-fns/isYesterday';
 import { parseISO } from 'date-fns/parseISO';
 import * as ImagePicker from 'expo-image-picker';
 import ImageView from 'react-native-image-viewing';
-import { supabase } from '../../lib/supabase';
+import { supabase, isApiBackend } from '../../lib/supabase';
 import { validateImagePickerAsset } from '../../utils/fileValidation';
 import { uploadImageToStorage } from '../../utils/storageUpload';
 import { useAuthStore } from '../../stores/authStore';
@@ -184,6 +184,30 @@ export default function ChatRoomScreen() {
       }
     };
   }, [bookingId, fetchMessages, markAsRead]);
+
+  // Web (API facade) has no realtime channel — poll while the room is open.
+  // Probe the newest row cheaply and only refetch when something changed,
+  // mirroring what the postgres_changes handlers do on native.
+  const messagesRef = useRef<Message[]>([]);
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
+  useEffect(() => {
+    if (!isApiBackend || !user) return;
+    const t = setInterval(async () => {
+      const { data } = await supabase
+        .from('messages')
+        .select('id, sender_id')
+        .eq('booking_id', bookingId)
+        .order('created_at', { ascending: false })
+        .limit(1);
+      const newest = (data ?? [])[0] as Message | undefined;
+      const lastLocal = messagesRef.current[messagesRef.current.length - 1];
+      if (newest && newest.id !== lastLocal?.id) {
+        await fetchMessages();
+        if (newest.sender_id !== user.id) markAsRead();
+      }
+    }, 4000);
+    return () => clearInterval(t);
+  }, [bookingId, user, fetchMessages, markAsRead]);
 
   useFocusEffect(
     useCallback(() => {

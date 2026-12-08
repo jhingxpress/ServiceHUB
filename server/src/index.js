@@ -777,6 +777,35 @@ fastify.post('/v1/rpc/:fn', { preHandler: fastify.auth }, async (req, reply) => 
       [req.user.sub, b.id]);
     return { marked: rowCount };
   }
+  if (req.params.fn === 'get_provider_conversations') {
+    const pid = (req.body || {}).p_provider_id;
+    if (pid !== req.user.sub) return reply.code(403).send({ error: 'forbidden' });
+    const { rows } = await pool.query(
+      `SELECT b.id AS booking_id, b.customer_id,
+              u.full_name AS customer_name, NULL AS customer_avatar,
+              lm.content AS last_message, lm.message_type AS last_message_type,
+              lm.created_at AS last_message_at,
+              COALESCE(ur.cnt, 0)::int AS unread_count,
+              s.name AS service_name
+       FROM bookings b
+       JOIN users u ON u.id = b.customer_id
+       LEFT JOIN services s ON s.id = b.service_id
+       LEFT JOIN LATERAL (
+         SELECT m.content, m.message_type, m.created_at
+         FROM messages m WHERE m.booking_id = b.id
+         ORDER BY m.created_at DESC, m.id DESC LIMIT 1
+       ) lm ON true
+       LEFT JOIN LATERAL (
+         SELECT count(*) AS cnt FROM messages x
+         WHERE x.booking_id = b.id AND x.receiver_id = $1 AND NOT x.is_read
+       ) ur ON true
+       WHERE b.provider_id = $1
+         AND (b.status IN ('accepted','on_the_way','arrived','in_progress','completed')
+              OR EXISTS (SELECT 1 FROM messages m2 WHERE m2.booking_id = b.id))
+       ORDER BY lm.created_at DESC NULLS LAST, b.created_at DESC`,
+      [pid]);
+    return rows;
+  }
   return {};
 });
 
