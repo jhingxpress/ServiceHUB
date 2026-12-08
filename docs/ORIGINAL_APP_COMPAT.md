@@ -94,3 +94,10 @@ Legend: ✅ works on VPS · ⚠️ degraded/stubbed · ❌ broken on web · 🚫
 5. **REST bookings insert dedupes on natural key** — advisory-lock + pending-window match returns the original booking on retry (no dup booking/notification); Lite path uses explicit `client_key`.
 6. **Non-booking notifications 403** — `createNotification` outside a booking context (KYC, tips, featured) is rejected; createNotification swallows errors so screens don't break, but recipients never see them.
 7. **Chat image messages** render only when `image_url` was uploaded in-session or stored as capability URL.
+
+## Verification evidence (latest)
+- **REST booking insert parity**: txn insert + provider notification + `?k=` photo claiming — same business rules as `POST /v1/bookings`; natural-key dedupe (advisory lock + 2min pending window) returns the original booking on retry — no dup row/notification (smoke: `REST booking retry returns same id`, `retry did not add a notification`).
+- **Photo access**: assigned provider opens `?k=` URL; unrelated accounts 404 (smoke-covered).
+- **Auth races fixed**: in-flight refresh dedupe within a tab; `navigator.locks('servicehub-refresh')` serializes refreshes across tabs incl. the static login page; a refresh response landing after sign-out/rotation cannot resurrect or clobber a session. Two-tab browser test: forced expiry in both → both stay signed in; sign-out during an in-flight refresh → session stays cleared.
+- **Android**: `assembleDebug` green in `android-build` workflow (Gradle + expo autolinking, JDK17). iOS: no `ios/` directory — typecheck only, runtime paths unverified.
+- **Perf (40KB/s, cold)**: login usable ~0.03–0.12s; dashboard usable 53.8–98.3s; transferred 581–738KB vs 877KB before. Poppins (4×~155KB TTF) leaves the critical path — lazy `FontFace` registration after nav-ready; system-font fallback until the weight's first use. Remaining bottleneck: 452KB main bundle + 82KB navigator chunk.
