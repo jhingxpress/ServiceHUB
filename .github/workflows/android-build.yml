@@ -30,4 +30,14 @@ jobs:
         run: npm ci
       - name: assembleDebug
         working-directory: android
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          if ! ./gradlew :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log; then
+            # Logs need repo auth to view — surface the failure tail as
+            # check-run annotations, which are anonymously readable.
+            grep -nE "error:|FAILED|FAILURE|Exception|Caused by" /tmp/gradle.log | tail -40 | while IFS= read -r l; do
+              echo "::error title=gradle::${l}"
+            done
+            tail -30 /tmp/gradle.log | while IFS= read -r l; do echo "::error::${l}"; done
+            exit 1
+          fi
