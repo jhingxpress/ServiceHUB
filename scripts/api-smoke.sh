@@ -167,6 +167,35 @@ ck "audit route unauth -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/
 ck "audit route customer -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/maintenance/photo-audit" -H "Authorization: Bearer $AT1")" 404
 ck "audit route provider -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/maintenance/photo-audit" -H "Authorization: Bearer $AT2")" 404
 
+P "original-app parity"
+# Pre-booking upload + capability URL (facade storage.from().upload path).
+UP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png")
+UID2=$(echo "$UP" | J "['photo']['id']"); UKEY=$(echo "$UP" | J "['photo']['access_key']")
+ck "pre-booking upload ok" "$([ -n "$UID2" ] && [ "$UID2" != None ] && echo yes)" yes
+ck "capability URL fetch -> 200" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/photos/$UID2?k=$UKEY")" 200
+ck "no-credential photo fetch -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$UID2)" 404
+ck "upload dedupe returns same id" "$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png" | J "['photo']['id']")" "$UID2"
+# REST bookings insert must notify the provider in-transaction (facade path).
+PROV=$(curl -s $B/v1/bookings/$BID -H "Authorization: Bearer $AT1" | J "['booking']['provider_id']")
+RB=$(curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"provider_id\":\"$PROV\",\"location\":\"smoke REST\",\"scheduled_date\":\"2026-02-01\",\"scheduled_time\":\"10:00:00\",\"photo_urls\":[\"$B/v1/photos/$UID2?k=$UKEY\"]}")
+RBID=$(echo "$RB" | J "['rows'][0]['id']")
+ck "REST booking insert 201" "$([ -n "$RBID" ] && [ "$RBID" != None ] && echo yes)" yes
+ck "REST booking notifies provider" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n['type']=='booking_created'))")" 1
+# REST notifications: client-side createNotification dedupes vs API-emitted
+# notifications; a non-party recipient is refused.
+NR=$(curl -s -X POST $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"user_id\":\"$PROV\",\"type\":\"booking_submitted\",\"title\":\"dup\",\"body\":\"dup\",\"data\":{\"booking_id\":\"$RBID\"}}")
+ck "client notification deduped" "$(echo "$NR" | J "['rows'].__len__()")" 0
+NR2=$(curl -s -X POST $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"user_id\":\"$PROV\",\"type\":\"review_request\",\"title\":\"t\",\"body\":\"b\",\"data\":{\"booking_id\":\"$RBID\"}}")
+ck "distinct notification inserts" "$(echo "$NR2" | J "['rows'].__len__()")" 1
+C2ID=$(curl -s $B/v1/me -H "Authorization: Bearer $AT3" | J "['user']['id']")
+ck "notification to non-party -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"user_id\":\"$C2ID\",\"type\":\"x\",\"data\":{\"booking_id\":\"$RBID\"}}")" 403
+# Client-side status notification dedupes vs the REST PATCH transition.
+curl -s -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d "{\"id\":\"$RBID\",\"patch\":{\"status\":\"accepted\"}}" > /dev/null
+SR=$(curl -s -X POST $B/v1/rest/notifications -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d "{\"user_id\":\"$(curl -s $B/v1/me -H "Authorization: Bearer $AT1" | J "['user']['id']")\",\"type\":\"booking_accepted\",\"title\":\"dup\",\"body\":\"dup\",\"data\":{\"booking_id\":\"$RBID\"}}")
+ck "client status notification deduped" "$(echo "$SR" | J "['rows'].__len__()")" 0
+# mark_messages_read via the rpc surface (original ChatRoomScreen call).
+ck "rpc mark_messages_read" "$(curl -s -X POST $B/v1/rpc/mark_messages_read -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"p_booking_id\":\"$BID\",\"p_user_id\":\"$C2ID\"}" | python3 -c "import sys,json;d=json.load(sys.stdin);print('marked' in d or 'marked' in str(d))")" True
+
 P "booking chat"
 CHAT_KEY="smoke-chat-$(date +%s)-$RANDOM"
 CM=$(curl -s -X POST $B/v1/bookings/$BID/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"content\":\"smoke hello\",\"client_key\":\"$CHAT_KEY\"}")

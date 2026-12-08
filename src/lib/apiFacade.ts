@@ -165,12 +165,28 @@ const FK_HINTS: Record<string, string> = {
 };
 
 const rowCache = new Map<string, any[]>();
+const rowCacheAt = new Map<string, number>();
+const rowInflight = new Map<string, Promise<any[]>>();
+const ROW_TTL_MS = 8000;
 async function rowsFor(table: string): Promise<any[]> {
   if (!(await ensureFresh())) return [];
-  const { body } = await api(`/rest/${table}`);
-  const rows = body.rows || [];
-  rowCache.set(table, rows);
-  return rows;
+  // Short-TTL dedupe: a screen that issues several selects over the same
+  // table in one render pass makes one HTTP request, not N.
+  if (Date.now() - (rowCacheAt.get(table) || 0) < ROW_TTL_MS) return cached(table);
+  if (rowInflight.has(table)) return rowInflight.get(table)!;
+  const p = api(`/rest/${table}`).then(({ body }) => {
+    const rows = body.rows || [];
+    rowCache.set(table, rows);
+    rowCacheAt.set(table, Date.now());
+    rowInflight.delete(table);
+    return rows;
+  }).catch((e) => { rowInflight.delete(table); throw e; });
+  rowInflight.set(table, p);
+  return p;
+}
+function invalidateTable(table: string) {
+  rowCache.delete(table);
+  rowCacheAt.delete(table);
 }
 const cached = (t: string) => rowCache.get(t) || [];
 
@@ -301,6 +317,7 @@ function buildQuery(table: string) {
   };
   const exec = async (): Promise<any> => {
     if (state.method === 'POST') {
+      invalidateTable(table);
       const { status, body } = await api(`/rest/${table}`, { method: 'POST', body: JSON.stringify(state.body) });
       if (status >= 400) return { data: null, error: { message: body.error || 'insert failed', status } };
       const rows = state.select === '*' || state.select ? body.rows : body.rows;
@@ -308,8 +325,14 @@ function buildQuery(table: string) {
     }
     if (state.method === 'PATCH') {
       const id = (state.ops.find((o: any) => o.type === 'eq' && o.args[0] === 'id') || {}).args?.[1];
+      // Carry non-id equality filters (eq + .filter('a->>b','eq',v)) so scoped
+      // updates like notifications update().eq('type',...).filter(...) work.
+      const filters = state.ops
+        .filter((o: any) => (o.type === 'eq' || o.type === 'filter') && o.args[0] !== 'id')
+        .map((o: any) => ({ col: o.args[0], val: o.args[o.args.length - 1] }));
+      invalidateTable(table);
       const { status, body } = await api(`/rest/${table}`, {
-        method: 'PATCH', body: JSON.stringify({ id, patch: state.body }),
+        method: 'PATCH', body: JSON.stringify({ id, patch: state.body, filters }),
       });
       if (status >= 400) return { data: null, error: { message: body.error || 'update failed', status } };
       return { data: state.single ? body.rows[0] || null : body.rows, error: null };
@@ -367,6 +390,9 @@ function buildQuery(table: string) {
   return q;
 }
 
+// Chosen storage path -> uploaded photo identity, for getPublicUrl/signedUrl.
+const uploadPaths = new Map<string, { id: string; key: string }>();
+
 const facade: any = {
   auth,
   from: (table: string) => buildQuery(table),
@@ -393,9 +419,38 @@ const facade: any = {
   removeAllChannels: async () => [],
   getChannels: () => [],
   storage: {
+    // All buckets map to the API's booking-photos store: upload returns the
+    // caller-chosen path (Supabase semantics) and getPublicUrl hands back a
+    // same-origin capability URL (?k=) usable from <img> tags without
+    // Authorization headers — parity with the original public buckets.
     from: () => ({
-      getPublicUrl: () => ({ data: { publicUrl: '' } }),
-      upload: async () => ({ data: null, error: { message: 'storage not yet on self-hosted backend' } }),
+      upload: async (path: string, file: any, opts?: any) => {
+        if (!(await ensureFresh())) return { data: null, error: { message: 'unauthenticated' } };
+        const buf = file?.arrayBuffer ? await file.arrayBuffer() : file;
+        const res = await fetch(`${API_BASE}/uploads`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${session!.access_token}`,
+            'content-type': opts?.contentType || 'image/jpeg',
+          },
+          body: buf,
+        });
+        const body = await res.json().catch(() => ({}));
+        if (res.status >= 400)
+          return { data: null, error: { message: body.error || 'upload failed', status: res.status } };
+        uploadPaths.set(path, { id: body.photo.id, key: body.photo.access_key });
+        return { data: { path }, error: null };
+      },
+      getPublicUrl: (path: string) => {
+        const m = uploadPaths.get(path);
+        return { data: { publicUrl: m ? `${API_BASE}/photos/${m.id}?k=${m.key}` : '' } };
+      },
+      createSignedUrl: async (path: string) => {
+        const m = uploadPaths.get(path);
+        const signedUrl = m ? `${API_BASE}/photos/${m.id}?k=${m.key}`
+          : /^https?:|^\//.test(path) ? path : '';
+        return { data: signedUrl ? { signedUrl } : null, error: null };
+      },
       download: async () => ({ data: null, error: { message: 'storage not yet on self-hosted backend' } }),
       remove: async () => ({ data: null, error: null }),
     }),

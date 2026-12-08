@@ -357,15 +357,67 @@ fastify.get('/v1/bookings/:id/photos', { preHandler: fastify.auth }, async (req,
   return { photos: rows.map(photoRow) };
 });
 
-// Binary fetch: same booking scope (customer or assigned provider only).
-fastify.get('/v1/photos/:pid', { preHandler: fastify.auth }, async (req, reply) => {
+// Pre-booking upload for the original Expo flow: the app uploads the photo
+// first (Supabase storage semantics) and references the URL in
+// booking.photo_urls. The row starts with booking_id NULL and is claimed by
+// the bookings INSERT handlers when the URL appears there.
+fastify.post('/v1/uploads', { preHandler: fastify.auth }, async (req, reply) => {
+  const ct = (req.headers['content-type'] || '').split(';')[0];
+  const ext = PHOTO_TYPES[ct];
+  if (!ext) return reply.code(415).send({ error: 'unsupported image type — jpeg, png or webp' });
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || !buf.length) return reply.code(400).send({ error: 'empty file' });
+  if (buf.length > MAX_PHOTO_BYTES) return reply.code(413).send({ error: 'photo over 5 MB' });
+  const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  // Retried upload after a lost response: return the existing row (linked or
+  // not) instead of writing the bytes twice.
+  const { rows: [dup] } = await pool.query(
+    'SELECT * FROM booking_photos WHERE uploaded_by=$1 AND sha256=$2 ORDER BY created_at LIMIT 1',
+    [req.user.sub, sha]);
+  if (dup) return reply.code(200).send({ photo: { ...photoRow(dup), access_key: dup.access_key } });
+  const key = crypto.randomBytes(24).toString('hex');
+  const rel = `unlinked/${crypto.randomUUID()}${ext}`;
+  const { rows: [ins] } = await pool.query(
+    `INSERT INTO booking_photos(booking_id,filename,content_type,size,sha256,uploaded_by,access_key)
+     VALUES(NULL,$1,$2,$3,$4,$5,$6)
+     ON CONFLICT (uploaded_by,sha256) WHERE booking_id IS NULL DO NOTHING
+     RETURNING *`, [rel, ct, buf.length, sha, req.user.sub, key]);
+  if (!ins) {
+    const { rows: [d2] } = await pool.query(
+      'SELECT * FROM booking_photos WHERE uploaded_by=$1 AND sha256=$2 ORDER BY created_at LIMIT 1',
+      [req.user.sub, sha]);
+    return reply.code(200).send({ photo: { ...photoRow(d2), access_key: d2.access_key } });
+  }
+  try {
+    await fsp.mkdir(path.join(UPLOAD_DIR, 'unlinked'), { recursive: true });
+    await fsp.writeFile(path.join(UPLOAD_DIR, rel), buf);
+  } catch (e) {
+    await pool.query('DELETE FROM booking_photos WHERE id=$1', [ins.id]).catch(() => {});
+    throw e;
+  }
+  return reply.code(201).send({ photo: { ...photoRow(ins), access_key: key } });
+});
+
+// Binary fetch. Two credentials:
+//  - ?k=<access_key> — a per-photo capability secret minted at upload time,
+//    used by <img> tags that cannot send Authorization (parity with the
+//    original public 'booking-photos' bucket, but per-photo revocable).
+//  - Bearer token — must be the booking's customer/assigned provider, an
+//    admin, or the uploader of a not-yet-linked photo; strangers get 404.
+fastify.get('/v1/photos/:pid', async (req, reply) => {
   if (!/^[0-9a-f-]{36}$/i.test(req.params.pid)) return reply.code(404).send({ error: 'photo not found' });
   const { rows: [p] } = await pool.query(
     `SELECT bp.*, b.customer_id, b.provider_id
-       FROM booking_photos bp JOIN bookings b ON b.id = bp.booking_id
+       FROM booking_photos bp LEFT JOIN bookings b ON b.id = bp.booking_id
       WHERE bp.id=$1`, [req.params.pid]);
-  if (!p || req.user.role !== 'admin' && p.customer_id !== req.user.sub && p.provider_id !== req.user.sub)
-    return reply.code(404).send({ error: 'photo not found' });
+  if (!p) return reply.code(404).send({ error: 'photo not found' });
+  const h = req.headers.authorization || '';
+  let user = null;
+  if (h.startsWith('Bearer ')) { try { user = jwt.verify(h.slice(7), JWT_SECRET); } catch { /* invalid */ } }
+  const byKey = req.query.k && p.access_key && req.query.k === p.access_key;
+  const byUser = user && (user.role === 'admin' || p.uploaded_by === user.sub
+    || (p.booking_id && (p.customer_id === user.sub || p.provider_id === user.sub)));
+  if (!byKey && !byUser) return reply.code(404).send({ error: 'photo not found' });
   const file = path.join(UPLOAD_DIR, p.filename);
   if (!file.startsWith(path.resolve(UPLOAD_DIR)) || !fs.existsSync(file))
     return reply.code(404).send({ error: 'photo not found' });
@@ -528,27 +580,109 @@ fastify.get('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) 
 
 // Inserts: owner columns are force-set to the requester; catalog writes denied.
 const INSERT_OWNER_COL = { saved_locations: 'user_id', favorite_providers: 'customer_id',
-  provider_views: 'user_id', notifications: 'user_id', messages: 'sender_id', reviews: 'customer_id' };
+  provider_views: 'user_id', messages: 'sender_id', reviews: 'customer_id' };
+
+// Client-written notification types collapse onto the API-emitted classes so
+// the app's own createNotification() call dedupes against the same-transaction
+// notification the booking/message endpoints already wrote.
+const NOTIF_CLASS = (t) => t === 'booking_submitted' ? 'booking_created'
+  : /^booking_/.test(t || '') && t !== 'booking_created' ? 'booking_status' : t;
 
 fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) => {
   const { table } = req.params;
   const body = req.body || {};
   if (table === 'bookings') {
     if (req.user.role !== 'customer') return reply.code(403).send({ error: 'customers only' });
-    const { rows: [b] } = await pool.query(
-      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,scheduled_date,
-         scheduled_time,address,location,latitude,longitude,booking_city,booking_province,
-         photo_urls,notes,total_amount,price,status)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,'pending'))
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [b] } = await client.query(
+        `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,scheduled_date,
+           scheduled_time,address,location,latitude,longitude,booking_city,booking_province,
+           photo_urls,notes,total_amount,price,status)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,'pending'))
+         RETURNING *`,
+        [req.user.sub, body.provider_id, body.service_id || null, body.scheduled_at || null,
+         body.scheduled_date || null, body.scheduled_time || null,
+         body.address || body.location || '', body.location || null,
+         body.latitude || null, body.longitude || null,
+         body.booking_city || null, body.booking_province || null,
+         body.photo_urls || null, body.notes || '', body.total_amount || null,
+         body.price || body.total_amount || null, body.status]);
+      // Claim pre-booking uploads whose capability URLs appear in photo_urls
+      // (the original app stores getPublicUrl output verbatim there).
+      const photoIds = (Array.isArray(body.photo_urls) ? body.photo_urls : [])
+        .map((u) => (typeof u === 'string' ? u.match(/\/v1\/photos\/([0-9a-f-]{36})/i)?.[1] : null))
+        .filter(Boolean);
+      for (const pid of photoIds) {
+        await client.query(
+          'UPDATE booking_photos SET booking_id=$1 WHERE id=$2 AND uploaded_by=$3 AND booking_id IS NULL',
+          [b.id, pid, req.user.sub]);
+      }
+      // Same-transaction provider notification — identical to POST /v1/bookings:
+      // a rejected insert or rolled-back retry can never emit a notice.
+      await client.query(
+        `INSERT INTO notifications(user_id,booking_id,type,title,body)
+         VALUES($1,$2,'booking_created',$3,$4)`,
+        [body.provider_id, b.id, 'New booking request',
+         `${req.user.name || 'A customer'} booked a service`]);
+      await client.query('COMMIT');
+      return reply.code(201).send({ rows: [b] });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally { client.release(); }
+  }
+  if (table === 'notifications') {
+    // The original app notifies recipients client-side (createNotification).
+    // Recipient targeting: the requester and user_id must share the booking in
+    // data.booking_id. Inserts dedupe (both directions) against notifications
+    // the API writes transactionally — a double-write can never double-notify.
+    const bid = body.booking_id || body.data?.booking_id || null;
+    if (!body.user_id || typeof bid !== 'string' || !/^[0-9a-f-]{36}$/i.test(bid))
+      return reply.code(403).send({ error: 'booking context required' });
+    const { rows: [party] } = await pool.query(
+      `SELECT 1 FROM bookings WHERE id=$1 AND (customer_id=$2 OR provider_id=$2)
+         AND (customer_id=$3 OR provider_id=$3)`, [bid, req.user.sub, body.user_id]);
+    if (!party) return reply.code(403).send({ error: 'recipient is not a booking party' });
+    const cls = NOTIF_CLASS(body.type);
+    const { rows: [r] } = await pool.query(
+      `INSERT INTO notifications(user_id,booking_id,type,title,body,data,is_read)
+       SELECT $1,$2,$3,$4,$5,$6,false
+       WHERE NOT EXISTS (
+         SELECT 1 FROM notifications
+          WHERE user_id=$1 AND booking_id=$2 AND (type=$7 OR type=$8)
+            AND created_at > now() - interval '5 minutes')
        RETURNING *`,
-      [req.user.sub, body.provider_id, body.service_id || null, body.scheduled_at || null,
-       body.scheduled_date || null, body.scheduled_time || null,
-       body.address || body.location || '', body.location || null,
-       body.latitude || null, body.longitude || null,
-       body.booking_city || null, body.booking_province || null,
-       body.photo_urls || null, body.notes || '', body.total_amount || null,
-       body.price || body.total_amount || null, body.status]);
-    return reply.code(201).send({ rows: [b] });
+      [body.user_id, bid, body.type || 'general', body.title || '', body.body || '',
+       JSON.stringify(body.data || {}), cls, body.type || 'general']);
+    return reply.code(r ? 201 : 200).send({ rows: r ? [r] : [] });
+  }
+  if (table === 'messages') {
+    // Sender is forced below; receiver must be the other booking party, and
+    // the chat_message notification rides in the same transaction.
+    const b = await loadBookingAuthorized(body.booking_id, req.user);
+    if (!b) return reply.code(404).send({ error: 'booking not found' });
+    const receiver = req.user.sub === b.customer_id ? b.provider_id : b.customer_id;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [m] } = await client.query(
+        `INSERT INTO messages(booking_id,sender_id,receiver_id,content,message_type,image_url)
+         VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [b.id, req.user.sub, receiver, body.content || '',
+         body.message_type || 'text', body.image_url || null]);
+      await client.query(
+        `INSERT INTO notifications(user_id,booking_id,type,title,body)
+         VALUES($1,$2,'chat_message',$3,$4)`,
+        [receiver, b.id, `Message from ${req.user.name || 'the other party'}`,
+         String(body.content || 'photo').slice(0, 120)]);
+      await client.query('COMMIT');
+      return reply.code(201).send({ rows: [m] });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally { client.release(); }
   }
   const col = INSERT_OWNER_COL[table];
   if (!col) return reply.code(403).send({ error: 'writes not allowed' });
@@ -565,7 +699,25 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
 // Updates: bookings status transitions only (same rules as the typed route).
 fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) => {
   const { table } = req.params;
-  const { id, patch } = req.body || {};
+  const { id, patch, filters } = req.body || {};
+  if (table === 'notifications') {
+    // The Expo app clears chat notifications via update({is_read:true}) with
+    // eq filters — allow is_read flips on the caller's own rows only.
+    if (Object.keys(patch || {}).some((k) => k !== 'is_read'))
+      return reply.code(403).send({ error: 'unsupported patch' });
+    let where = 'user_id=$1';
+    const params = [req.user.sub];
+    for (const f of filters || []) {
+      if (f.col === 'type') { params.push(f.val); where += ` AND type=$${params.length}`; }
+      else if (/booking_id$/.test(f.col || '')) {
+        params.push(f.val);
+        where += ` AND (data->>'booking_id'=$${params.length} OR booking_id::text=$${params.length})`;
+      }
+    }
+    const { rowCount } = await pool.query(
+      `UPDATE notifications SET is_read=true WHERE ${where} AND NOT is_read`, params);
+    return { rows: [], marked: rowCount };
+  }
   if (table !== 'bookings' || !id) return reply.code(403).send({ error: 'updates not allowed' });
   const target = patch.status;
   const transitions = req.user.role === 'provider' ? PROVIDER_TRANSITIONS
@@ -574,14 +726,45 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
   const b = await loadBookingAuthorized(id, req.user);
   if (!b) return reply.code(404).send({ error: 'booking not found' });
   if (!transitions[target].includes(b.status)) return reply.code(409).send({ error: `cannot move ${b.status} -> ${target}` });
-  const { rows: [r] } = await pool.query(
-    'UPDATE bookings SET status=$1, updated_at=now() WHERE id=$2 RETURNING *', [target, id]);
-  return { rows: [r] };
+  // Status change + recipient notification in one transaction — same rules
+  // as PATCH /v1/bookings/:id/status.
+  const recipient = req.user.role === 'provider' ? b.customer_id : b.provider_id;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [r] } = await client.query(
+      'UPDATE bookings SET status=$1, updated_at=now() WHERE id=$2 RETURNING *', [target, b.id]);
+    await client.query(
+      `INSERT INTO notifications(user_id,booking_id,type,title,body)
+       VALUES($1,$2,'booking_status',$3,$4)`,
+      [recipient, b.id, `Booking ${target.replace(/_/g, ' ')}`,
+       `${b.service_title || 'Booking'} moved to ${target.replace(/_/g, ' ')}`]);
+    await client.query('COMMIT');
+    return { rows: [r] };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally { client.release(); }
 });
 
-// RPC stubs: feature-level functions land in later slices; return empty
-// results so screens render defaults instead of crashing.
-fastify.post('/v1/rpc/:fn', { preHandler: fastify.auth }, async () => ({}));
+// RPCs the original screens call, implemented on the API; everything else
+// returns an empty result so screens render defaults instead of crashing.
+fastify.post('/v1/rpc/:fn', { preHandler: fastify.auth }, async (req, reply) => {
+  if (req.params.fn === 'mark_messages_read') {
+    const bid = (req.body || {}).p_booking_id;
+    const b = await loadBookingAuthorized(bid, req.user);
+    if (!b) return reply.code(404).send({ error: 'booking not found' });
+    const { rowCount } = await pool.query(
+      'UPDATE messages SET is_read=true WHERE booking_id=$1 AND receiver_id=$2 AND NOT is_read',
+      [b.id, req.user.sub]);
+    await pool.query(
+      `UPDATE notifications SET is_read=true
+       WHERE user_id=$1 AND type='chat_message' AND booking_id=$2 AND NOT is_read`,
+      [req.user.sub, b.id]);
+    return { marked: rowCount };
+  }
+  return {};
+});
 
 // ---------- boot ----------
 
