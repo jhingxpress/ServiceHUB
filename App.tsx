@@ -169,29 +169,48 @@ async function handleNotificationTap(data: Record<string, unknown>) {
   }
 }
 
-export default function App() {
-  const { initialize, validateSession, setEmailJustVerified, setPasswordResetMode } = useAuthStore();
-  const [fontsLoaded] = useFonts({
+// Web: the four Poppins TTFs (~500KB) must not compete with the bundle on
+// the startup critical path — the app paints on the system font stack,
+// then this mounts once navigation is ready and Poppins swaps in when it
+// lands. Native keeps the eager map + splash-gated wait below.
+function DeferredFonts() {
+  useFonts({
     Poppins_400Regular,
     Poppins_500Medium,
     Poppins_600SemiBold,
     Poppins_700Bold,
   });
+  return null;
+}
+
+export default function App() {
+  const { initialize, validateSession, setEmailJustVerified, setPasswordResetMode } = useAuthStore();
+  const [fontsLoaded] = useFonts(
+    Platform.OS === 'web' ? {} : {
+      Poppins_400Regular,
+      Poppins_500Medium,
+      Poppins_600SemiBold,
+      Poppins_700Bold,
+    }
+  );
   // expo-font's web loader races slow font downloads: its internal
   // timeout can expire before the .ttf files arrive on slow links,
   // leaving fontsLoaded stuck and the app hidden behind the splash.
   // Web renders without gating — text falls back to system fonts until
   // Poppins lands; native keeps the splash-gated wait with a 4s bound.
   const [fontWaitExpired, setFontWaitExpired] = useState(false);
+  const [loadWebFonts, setLoadWebFonts] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => setFontWaitExpired(true), 4000);
-    return () => clearTimeout(t);
+    const f = setTimeout(() => setLoadWebFonts(true), 6000);
+    return () => { clearTimeout(t); clearTimeout(f); };
   }, []);
   const fontsReady = Platform.OS === 'web' ? true : fontsLoaded || fontWaitExpired;
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const handleNavigationReady = useCallback(() => {
     const initialRoute = navigationRef.current?.getCurrentRoute();
     diag('[NAV] Navigation ready — current route:', initialRoute?.name ?? 'unknown', 'params:', initialRoute?.params ?? null);
+    setLoadWebFonts(true);
   }, []);
 
   const handleNavigationStateChange = useCallback((state?: NavigationState) => {
@@ -627,6 +646,7 @@ export default function App() {
                 <AnnouncementOverlay />
               </RecaptchaProvider>
             </NavigationContainer>
+            {loadWebFonts && <DeferredFonts />}
           </ToastProvider>
         </ErrorBoundary>
       </SafeAreaProvider>

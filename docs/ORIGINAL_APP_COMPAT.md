@@ -67,11 +67,30 @@ Legend: ✅ works on VPS · ⚠️ degraded/stubbed · ❌ broken on web · 🚫
 | Staff management (create-staff, reset-staff-password, notify-featured-approved) | ❌ | invoke fails |
 | Staff login (is_staff_email rpc, staffAuditService) | ⚠️ | rpc stub; audit log table 🚫 |
 
+## Hosted-dependency inventory → VPS replacement plan
+
+| Hosted dependency | Used by (original features) | VPS replacement | Status / product decision |
+|---|---|---|---|
+| Supabase Auth (GoTrue) | login, session, refresh, sign-out | `/v1/auth/*` JWT + rotating refresh tokens | ✅ done for sign-in/refresh/sign-out |
+| Supabase Auth — signup / OAuth / password reset | Create account, Google sign-in, Forgot password | none yet — needs mailer + public signup decision | ❌ **product decision** |
+| Supabase Postgres + RLS | every screen's queries | `/v1/rest/:table` with server-side row scoping | ✅ for whitelisted tables; admin/moderation/KYC tables pending |
+| Supabase Realtime (`postgres_changes`) | live badges, chat updates, inbox refresh, moderation kick-out | stub → planned SSE/WebSocket gateway; ChatRoom polls as interim | ⚠️ **product decision** (build realtime service) |
+| Supabase Storage `booking-photos` | BookingScreen attachments | `/v1/uploads` + `?k=` capability URLs | ✅ done |
+| Supabase Storage `chat-media` | chat image messages | same upload path; signed-URL emulation partial | ⚠️ same-session uploads only |
+| Supabase Storage `kyc`, `provider-documents`, `service-images`, avatars/covers | KYC upload, provider docs, service images, profile photos | same `/v1/uploads` + tables need provisioning | ⚠️ upload works, metadata tables pending |
+| Edge fn `verify-recaptcha` + reCAPTCHA v3 WebView | login/signup bot protection | none (security service fails open) | ❌ **product decision** |
+| Edge fns `create-*-checkout` (tips, platform fee, featured) + Stripe | tip collection, platform-fee payment, featured listing purchase | none — needs payment-gateway decision (Stripe vs local) | ❌ **product decision** |
+| Edge fns `create-staff`, `reset-staff-password`, `notify-featured-approved` | staff admin | VPS admin endpoints | ❌ pending |
+| RPCs `admin_*` (ban, suspend, revoke, hide review, remove image) | admin moderation | VPS admin RPC implementations | ⚠️ stub `{}` silently no-ops |
+| Expo push (expo-notifications) | native push alerts | native only — unaffected by web; if self-hosting push, needs FCM/Expo key decision | ⚠️ native-only; decision if push required |
+| OSRM `router.project-osrm.org` / OSM tiles | provider map, live tracking, ETA | still third-party free services — keep or self-host OSRM | ⚠️ external dep remains |
+| Mapbox/Google maps components | MapDiscovery, LiveTracking | shimmed on web (`react-native-maps.web`) | ⚠️ maps render shimmed on web |
+
 ## Flags for review before merge
 1. **Standalone web login bypasses the original auth pipeline**: no reCAPTCHA v3, no lockout/rate-limit (`checkLoginAllowed` fails open on `isApiBackend`, `logLoginAttempt` skipped), no unverified-email/must-change-password flows. `public/index.html` + `securityService.ts`.
 2. **Admin/staff RPCs silently no-op** — moderation actions appear to succeed but do nothing.
 3. **Realtime entirely stubbed** — badge counters, chat, booking status, moderation kick-out all require refetch. SSE/WebSocket slice needed.
 4. **Photo capability URLs (`?k=`)** approximate the original public bucket; revoke-on-leak = rotate key. Original bucket was *fully* public — staging is stricter for bearer requests (party check) but any holder of the URL can fetch.
-5. **REST bookings insert has no idempotency key** — original had none either; Lite path does (`client_key`).
+5. **REST bookings insert dedupes on natural key** — advisory-lock + pending-window match returns the original booking on retry (no dup booking/notification); Lite path uses explicit `client_key`.
 6. **Non-booking notifications 403** — `createNotification` outside a booking context (KYC, tips, featured) is rejected; createNotification swallows errors so screens don't break, but recipients never see them.
 7. **Chat image messages** render only when `image_url` was uploaded in-session or stored as capability URL.

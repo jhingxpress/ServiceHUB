@@ -64,31 +64,43 @@ async function ensureFresh(): Promise<boolean> {
   return refresh();
 }
 
+function readStoredSession(): Session | null {
+  try {
+    const raw = store.getItem(STORE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
 // Another tab can rotate the refresh token first — adopt whatever is in
 // storage instead of racing it and logging every tab out.
 function adoptStoredSession(): boolean {
-  try {
-    const raw = store.getItem(STORE_KEY);
-    const stored = raw ? JSON.parse(raw) : null;
-    if (stored?.refresh_token && stored.refresh_token !== session?.refresh_token) {
-      session = stored;
-      return true;
-    }
-  } catch { /* malformed storage — treat as absent */ }
+  const stored = readStoredSession();
+  if (stored?.refresh_token && stored.refresh_token !== session?.refresh_token) {
+    session = stored;
+    return true;
+  }
   return false;
 }
 
 async function refresh(): Promise<boolean> {
   if (adoptStoredSession()) return true;
-  if (!session?.refresh_token) return false;
+  const rt = session?.refresh_token;
+  if (!rt) return false;
   const { status, body } = await api('/auth/refresh', {
     method: 'POST',
-    body: JSON.stringify({ refresh_token: session.refresh_token }),
+    body: JSON.stringify({ refresh_token: rt }),
   }, false);
   if (status !== 200) {
     if (adoptStoredSession()) return true;
     setSession(null); emit('SIGNED_OUT'); return false;
   }
+  // The response may land after a sign-out or another tab's rotation:
+  // only commit when storage still holds the exact token we sent. A
+  // cleared store means the user signed out and this response must not
+  // resurrect the session.
+  const stored = readStoredSession();
+  if (!stored?.refresh_token) { session = null; return false; }
+  if (stored.refresh_token !== rt) { session = stored; return true; }
   setSession({
     access_token: body.access_token,
     refresh_token: body.refresh_token,

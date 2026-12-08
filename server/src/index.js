@@ -606,6 +606,26 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      // Retry-after-lost-response safety for the original app's plain insert:
+      // serialize on the booking's natural key, then return the existing
+      // pending row instead of duplicating booking + notification.
+      await client.query(
+        'SELECT pg_advisory_xact_lock(hashtext($1))',
+        [`booking:${req.user.sub}:${body.provider_id}:${body.service_id || ''}:` +
+         `${body.scheduled_at || ''}:${body.scheduled_date || ''}:${body.scheduled_time || ''}:` +
+         `${body.address || body.location || ''}`]);
+      const { rows: [dup] } = await client.query(
+        `SELECT * FROM bookings WHERE customer_id=$1 AND provider_id=$2 AND status='pending'
+           AND created_at > now() - interval '2 minutes'
+           AND COALESCE(service_id::text,'') = COALESCE($3::text,'')
+           AND scheduled_at IS NOT DISTINCT FROM
+             COALESCE($4::timestamptz, ($5::date + $6::time)::timestamptz)
+           AND address = $7
+         ORDER BY created_at DESC LIMIT 1`,
+        [req.user.sub, body.provider_id, body.service_id || null,
+         body.scheduled_at || null, body.scheduled_date || null,
+         body.scheduled_time || null, body.address || body.location || '']);
+      if (dup) { await client.query('COMMIT'); return reply.code(200).send({ rows: [dup] }); }
       const { rows: [b] } = await client.query(
         `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,scheduled_date,
            scheduled_time,address,location,latitude,longitude,booking_city,booking_province,

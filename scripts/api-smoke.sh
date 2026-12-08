@@ -181,6 +181,12 @@ RB=$(curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'con
 RBID=$(echo "$RB" | J "['rows'][0]['id']")
 ck "REST booking insert 201" "$([ -n "$RBID" ] && [ "$RBID" != None ] && echo yes)" yes
 ck "REST booking notifies provider" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n['type']=='booking_created'))")" 1
+# Retry after a lost response: identical REST insert returns the original
+# booking (natural-key dedupe), never a duplicate booking or notification.
+RB_RETRY=$(curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"provider_id\":\"$PROV\",\"location\":\"smoke REST\",\"scheduled_date\":\"2026-02-01\",\"scheduled_time\":\"10:00:00\",\"photo_urls\":[\"$B/v1/photos/$UID2?k=$UKEY\"]}")
+ck "REST booking retry returns same id" "$(echo "$RB_RETRY" | J "['rows'][0]['id']")" "$RBID"
+ck "retry did not add a notification" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n['type']=='booking_created'))")" 1
+ck "REST booking changed payload is a new booking" "$(curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"provider_id\":\"$PROV\",\"location\":\"smoke REST changed\",\"scheduled_date\":\"2026-02-01\",\"scheduled_time\":\"10:00:00\"}" | python3 -c "import sys,json;d=json.load(sys.stdin);r=d['rows'][0];print(r['id'] != '$RBID' and r['status']=='pending')")" True
 # REST notifications: client-side createNotification dedupes vs API-emitted
 # notifications; a non-party recipient is refused.
 NR=$(curl -s -X POST $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"user_id\":\"$PROV\",\"type\":\"booking_submitted\",\"title\":\"dup\",\"body\":\"dup\",\"data\":{\"booking_id\":\"$RBID\"}}")
