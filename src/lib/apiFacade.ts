@@ -83,6 +83,15 @@ function adoptStoredSession(): boolean {
 }
 
 async function refresh(): Promise<boolean> {
+  // Web Locks serialize refreshes across tabs: without this, two tabs can
+  // POST /auth/refresh with the same token — the loser gets a 401 before
+  // the winner's rotation lands in storage and signs everyone out.
+  const locks = (typeof navigator !== 'undefined' ? (navigator as any).locks : null);
+  if (locks?.request) return locks.request('servicehub-refresh', doRefresh);
+  return doRefresh();
+}
+
+async function doRefresh(): Promise<boolean> {
   if (adoptStoredSession()) return true;
   const rt = session?.refresh_token;
   if (!rt) return false;
