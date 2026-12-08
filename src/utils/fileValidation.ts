@@ -46,6 +46,10 @@ const BUCKET_SIZE_LIMITS: Record<BucketName, number> = {
  */
 export function getFileExtension(uri: string): string {
   try {
+    // Data URIs (Expo web ImagePicker results) carry the declared image type
+    // instead of a filename extension.
+    const dataMatch = uri.match(/^data:(image\/[a-z0-9+.-]+)/i);
+    if (dataMatch) return dataMatch[1].split('/')[1].toLowerCase();
     const filename = uri.split('/').pop() || uri.split('\\').pop() || uri;
     const ext = filename.split('.').pop()?.toLowerCase() || '';
     return ext;
