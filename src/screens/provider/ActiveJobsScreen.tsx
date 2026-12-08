@@ -122,7 +122,7 @@ export default function ActiveJobsScreen() {
             <View style={styles.detailItem}>
               <Ionicons name="calendar-outline" size={14} color={COLORS.textLight} />
               <Text style={styles.detailText}>
-                {format(new Date(item.scheduled_date), 'EEE, MMM d')} at {item.scheduled_time?.slice(0, 5)}
+                {item.scheduled_date ? `${format(new Date(item.scheduled_date), 'EEE, MMM d')} at ${item.scheduled_time?.slice(0, 5) ?? ''}` : '—'}
               </Text>
             </View>
             <View style={styles.detailItem}>

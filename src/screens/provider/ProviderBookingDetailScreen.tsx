@@ -248,12 +248,12 @@ export default function ProviderBookingDetailScreen() {
           <View style={styles.infoRow}>
             <Ionicons name="calendar-outline" size={16} color={COLORS.textSecondary} />
             <Text style={styles.infoLabel}>Date</Text>
-            <Text style={styles.infoValue}>{format(new Date(booking.scheduled_date), 'EEEE, MMM d, yyyy')}</Text>
+            <Text style={styles.infoValue}>{booking.scheduled_date ? format(new Date(booking.scheduled_date), 'EEEE, MMM d, yyyy') : '—'}</Text>
           </View>
           <View style={styles.infoRow}>
             <Ionicons name="time-outline" size={16} color={COLORS.textSecondary} />
             <Text style={styles.infoLabel}>Time</Text>
-            <Text style={styles.infoValue}>{format(new Date(`1970-01-01T${booking.scheduled_time}`), 'h:mm a')}</Text>
+            <Text style={styles.infoValue}>{booking.scheduled_time ? format(new Date(`1970-01-01T${booking.scheduled_time}`), 'h:mm a') : '—'}</Text>
           </View>
           <View style={styles.infoRow}>
             <Ionicons name="location-outline" size={16} color={COLORS.textSecondary} />

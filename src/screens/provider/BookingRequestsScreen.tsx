@@ -165,7 +165,7 @@ export default function BookingRequestsScreen() {
             <Text style={styles.serviceName} numberOfLines={1}>{item.service?.name ?? 'Service'}</Text>
             <View style={styles.metaRow}>
               <Ionicons name="calendar-outline" size={12} color={COLORS.textLight} />
-              <Text style={styles.metaText}>{format(new Date(item.scheduled_date), 'MMM d')} at {item.scheduled_time?.slice(0, 5)}</Text>
+              <Text style={styles.metaText}>{item.scheduled_date ? `${format(new Date(item.scheduled_date), 'MMM d')} at ${item.scheduled_time?.slice(0, 5) ?? ''}` : '—'}</Text>
               <Ionicons name="location-outline" size={12} color={COLORS.textLight} />
               <Text style={styles.metaText} numberOfLines={1}>{item.location}</Text>
             </View>

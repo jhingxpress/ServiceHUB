@@ -151,8 +151,9 @@ fastify.post('/v1/bookings', { preHandler: fastify.auth }, async (req, reply) =>
   try {
     await client.query('BEGIN');
     const { rows: [b] } = await client.query(
-      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,address,notes,price,client_key)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+      `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,scheduled_date,scheduled_time,
+         address,notes,price,client_key)
+       VALUES($1,$2,$3,$4::timestamptz,$4::timestamptz::date,$4::timestamptz::time,$5,$6,$7,$8)
        ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING
        RETURNING id`,
       [req.user.sub, svc.provider_id, service_id, scheduled_at || null, address || '', notes || '', svc.price,
@@ -609,7 +610,11 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
         `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,scheduled_date,
            scheduled_time,address,location,latitude,longitude,booking_city,booking_province,
            photo_urls,notes,total_amount,price,status)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,'pending'))
+         VALUES($1,$2,$3,
+           COALESCE($4::timestamptz, ($5::date + $6::time)::timestamptz),
+           COALESCE($5::date, $4::timestamptz::date),
+           COALESCE($6::time, $4::timestamptz::time),
+           $7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,'pending'))
          RETURNING *`,
         [req.user.sub, body.provider_id, body.service_id || null, body.scheduled_at || null,
          body.scheduled_date || null, body.scheduled_time || null,

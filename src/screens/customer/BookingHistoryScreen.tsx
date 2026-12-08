@@ -98,7 +98,7 @@ export default function BookingHistoryScreen() {
             <View style={styles.metaRow}>
               <Ionicons name="calendar-outline" size={12} color={COLORS.textLight} />
               <Text style={styles.dateText}>
-                {format(new Date(item.scheduled_date), 'MMM d, yyyy')}
+                {item.scheduled_date ? format(new Date(item.scheduled_date), 'MMM d, yyyy') : '—'}
               </Text>
               {item.total_amount != null && item.total_amount > 0 && (
                 <>
