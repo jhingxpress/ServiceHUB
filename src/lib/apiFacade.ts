@@ -82,13 +82,18 @@ function adoptStoredSession(): boolean {
   return false;
 }
 
+let refreshInflight: Promise<boolean> | null = null;
 async function refresh(): Promise<boolean> {
+  // In-tab dedupe: concurrent api() calls on an expired session share one
+  // refresh instead of each rotating the token in turn.
+  if (refreshInflight) return refreshInflight;
   // Web Locks serialize refreshes across tabs: without this, two tabs can
   // POST /auth/refresh with the same token — the loser gets a 401 before
   // the winner's rotation lands in storage and signs everyone out.
   const locks = (typeof navigator !== 'undefined' ? (navigator as any).locks : null);
-  if (locks?.request) return locks.request('servicehub-refresh', doRefresh);
-  return doRefresh();
+  refreshInflight = (locks?.request ? locks.request('servicehub-refresh', doRefresh) : doRefresh())
+    .finally(() => { refreshInflight = null; });
+  return refreshInflight;
 }
 
 async function doRefresh(): Promise<boolean> {
