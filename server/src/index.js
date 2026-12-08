@@ -374,7 +374,16 @@ fastify.post('/v1/uploads', { preHandler: fastify.auth }, async (req, reply) => 
   const { rows: [dup] } = await pool.query(
     'SELECT * FROM booking_photos WHERE uploaded_by=$1 AND sha256=$2 ORDER BY created_at LIMIT 1',
     [req.user.sub, sha]);
-  if (dup) return reply.code(200).send({ photo: { ...photoRow(dup), access_key: dup.access_key } });
+  if (dup) {
+    // Rows created by the booking-scoped endpoint have no access_key — mint
+    // one so the returned capability URL is actually fetchable.
+    let key = dup.access_key;
+    if (!key) {
+      key = crypto.randomBytes(24).toString('hex');
+      await pool.query('UPDATE booking_photos SET access_key=$1 WHERE id=$2', [key, dup.id]);
+    }
+    return reply.code(200).send({ photo: { ...photoRow(dup), access_key: key } });
+  }
   const key = crypto.randomBytes(24).toString('hex');
   const rel = `unlinked/${crypto.randomUUID()}${ext}`;
   const { rows: [ins] } = await pool.query(
