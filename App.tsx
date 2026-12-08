@@ -16,6 +16,7 @@ import {
   Alert,
 } from 'react-native';
 import { useFonts } from 'expo-font';
+import { Asset } from 'expo-asset';
 
 // Web: react-native's Alert.alert ignores its button specs in the browser,
 // so confirm dialogs (booking accept/reject, destructive actions) could
@@ -169,17 +170,30 @@ async function handleNotificationTap(data: Record<string, unknown>) {
   }
 }
 
-// Web: the four Poppins TTFs (~500KB) must not compete with the bundle on
-// the startup critical path — the app paints on the system font stack,
-// then this mounts once navigation is ready and Poppins swaps in when it
-// lands. Native keeps the eager map + splash-gated wait below.
+// Web: the four Poppins TTFs (~600KB) must not compete with the bundle on
+// the startup critical path. The app paints on the system font stack;
+// this mounts after navigation is ready and *registers* the FontFaces —
+// without calling load(), so each weight downloads lazily only when
+// rendered text actually uses it, then swaps in. Native keeps the eager
+// map + splash-gated wait below.
 function DeferredFonts() {
-  useFonts({
-    Poppins_400Regular,
-    Poppins_500Medium,
-    Poppins_600SemiBold,
-    Poppins_700Bold,
-  });
+  useEffect(() => {
+    const uriOf = (m: any) => {
+      try { return Asset.fromModule(m).uri; } catch { return typeof m === 'string' ? m : null; }
+    };
+    const faces: [string, string | null][] = [
+      ['Poppins_400Regular', uriOf(Poppins_400Regular)],
+      ['Poppins_500Medium', uriOf(Poppins_500Medium)],
+      ['Poppins_600SemiBold', uriOf(Poppins_600SemiBold)],
+      ['Poppins_700Bold', uriOf(Poppins_700Bold)],
+    ];
+    for (const [family, url] of faces) {
+      if (!url) continue;
+      try {
+        (document as any).fonts.add(new FontFace(family, `url(${url})`));
+      } catch { /* FontFace unsupported — system fonts continue */ }
+    }
+  }, []);
   return null;
 }
 
