@@ -134,7 +134,9 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          target: google_apis
+          # AOSP build (no GMS): the Pixel Launcher repeatedly ANRs on the
+          # hosted runner and its dialog steals taps; Launcher3 doesn't.
+          target: default
           arch: x86_64
           profile: pixel_6
           force-avd-creation: false

@@ -351,7 +351,12 @@ def main():
                 time.sleep(0.4)
             sh('adb', 'shell', 'input', 'keyevent', '123', check=False)  # MOVE_END
             sh('adb', 'shell', 'input', 'keyevent', *(['67'] * 60), check=False)  # DEL x60
-            type_text(value)
+            # Type in two chunks — a mid-type ANR truncates input, and the
+            # verify below then resumes by clearing + retyping anyway.
+            half = len(value) // 2
+            type_text(value[:half])
+            time.sleep(0.4)
+            type_text(value[half:])
             time.sleep(0.6)
             # The verify dump can race an ANR overlay — clear dialogs first,
             # and a dump with zero fields is inconclusive, not a failure.
