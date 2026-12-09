@@ -322,6 +322,16 @@ def main():
     sh('adb', 'shell', 'settings', 'put', 'secure', 'location_mode', '3', check=False)
     sh('adb', 'shell', 'settings', 'put', 'secure',
        'location_providers_allowed', 'gps,network', check=False)
+    sh('adb', 'shell', 'settings', 'put', 'secure',
+       'assisted_gps_enabled', '1', check=False)
+    # cmd location is the service-level toggle API 30+ actually honors
+    sh('adb', 'shell', 'cmd', 'location', 'set-location-enabled', 'true',
+       check=False)
+    lm = sh('adb', 'shell', 'settings', 'get', 'secure', 'location_mode',
+            check=False).strip()
+    prov = sh('adb', 'shell', 'settings', 'get', 'secure',
+              'location_providers_allowed', check=False).strip()
+    note(f'location_mode={lm} providers={prov}')
 
     print(f'installing {APK}', flush=True)
     sh('adb', 'install', '-r', '-d', APK, timeout=300)
