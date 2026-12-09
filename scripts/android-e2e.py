@@ -62,7 +62,8 @@ def fail(msg):
     except Exception:
         pass
     print(f"::error::{msg} || texts={texts} || top={top} "
-          f"|| api={api} || rn={rn}", flush=True)
+          f"|| api={api} || rn={rn} || dismissed={DISMISSED[-3:]}",
+          flush=True)
     dump_logcat()
     sys.exit(1)
 
@@ -193,14 +194,23 @@ def dismiss_keyboard():
     sh('adb', 'shell', 'input', 'keyevent', '111', check=False)  # ESC closes IME
 
 
+DISMISSED = []  # texts seen when auto-dismissing dialogs — the alert an
+# auto-tapped OK erased is often the actual error.
+
+
 def grant_dialogs():
     """Best-effort accept of permission + ANR/system dialogs. Quiet taps —
     per-tap notes would exhaust the ~10-notice annotation budget and hide
-    real diagnostics."""
+    real diagnostics. 'OK' taps record the dialog's texts first so an
+    auto-dismissed error alert is still captured."""
     for label in ['While using the app', 'Only this time', 'Allow', 'ALLOW',
                   'Precise', 'Wait', 'OK']:
+        if label == 'OK':
+            snap_texts = visible_texts(10)
         if tap_node(lambda t, d, c: t.strip().lower() == label.lower(), label,
                     quiet=True):
+            if label == 'OK' and snap_texts not in DISMISSED:
+                DISMISSED.append(snap_texts)
             time.sleep(1)
 
 
