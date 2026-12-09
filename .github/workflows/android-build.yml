@@ -134,9 +134,10 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          # AOSP build (no GMS): the Pixel Launcher repeatedly ANRs on the
-          # hosted runner and its dialog steals taps; Launcher3 doesn't.
-          target: default
+          # google_apis (GMS) — expo-location's fused provider needs Play
+          # Services; AOSP fails getCurrentPositionAsync with "unsatisfied
+          # device settings". Launcher ANRs are handled by the driver.
+          target: google_apis
           arch: x86_64
           profile: pixel_6
           force-avd-creation: false
