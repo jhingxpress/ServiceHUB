@@ -138,6 +138,9 @@ jobs:
           arch: x86_64
           profile: pixel_6
           force-avd-creation: false
+          cores: 4
+          ram-size: 4096M
+          heap-size: 768M
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
           script: python3 scripts/android-e2e.py

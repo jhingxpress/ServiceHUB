@@ -108,18 +108,19 @@ def find_node(pred):
     return None
 
 
-def tap_node(pred, label, timeout_s=0, refresh=True):
+def tap_node(pred, label, timeout_s=0, refresh=True, quiet=False):
     if refresh:
         ui_dump()
     node = find_node(pred)
     if not node:
         if timeout_s:
             if ui_wait_pred(pred, timeout_s):
-                return tap_node(pred, label, 0, refresh=False)
+                return tap_node(pred, label, 0, refresh=False, quiet=quiet)
         return False
     x, y, name = node
     sh('adb', 'shell', 'input', 'tap', str(x), str(y), check=False)
-    note(f'tapped "{label}" ({name!r} at {x},{y})')
+    if not quiet:
+        note(f'tapped "{label}" ({name!r} at {x},{y})')
     return True
 
 
@@ -172,10 +173,13 @@ def dismiss_keyboard():
 
 
 def grant_dialogs():
-    """Best-effort accept of permission + ANR/system dialogs."""
+    """Best-effort accept of permission + ANR/system dialogs. Quiet taps —
+    per-tap notes would exhaust the ~10-notice annotation budget and hide
+    real diagnostics."""
     for label in ['While using the app', 'Only this time', 'Allow', 'ALLOW',
                   'Precise', 'Wait', 'OK']:
-        if tap_node(lambda t, d, c: t.strip().lower() == label.lower(), label):
+        if tap_node(lambda t, d, c: t.strip().lower() == label.lower(), label,
+                    quiet=True):
             time.sleep(1)
 
 
