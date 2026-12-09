@@ -328,7 +328,17 @@ def main():
                 continue
             x, y = center(edits[idx])
             tap_xy(x, y)
-            time.sleep(0.6)
+            time.sleep(0.8)
+            # Verify the tap actually focused a field — if not, typing goes
+            # nowhere (field keeps showing its hint as text).
+            ui_dump()
+            focused = [e for e in edits_now() if e.get('focused') == 'true']
+            if not focused:
+                note(f'{label} attempt {attempt + 1}: tap at {x},{y} gave '
+                     f'no focus (texts={visible_texts(8)}) — trying DPAD')
+                # DPAD navigation can move focus without pointer accuracy
+                sh('adb', 'shell', 'input', 'keyevent', '61', check=False)  # TAB
+                time.sleep(0.4)
             sh('adb', 'shell', 'input', 'keyevent', '123', check=False)  # MOVE_END
             sh('adb', 'shell', 'input', 'keyevent', *(['67'] * 60), check=False)  # DEL x60
             type_text(value)
