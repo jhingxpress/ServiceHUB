@@ -279,40 +279,58 @@ def main():
     note('LAUNCH ok')
 
     STAGE = 'SIGNIN'
-    # Two EditTexts (email, password). Tap each and type.
     if not ui_wait_pred(lambda t, d, c: 'EditText' in c, 60):
         snap('signin-no-fields'); dump_logcat()
         fail('no EditText fields on login screen')
-    ui_dump()
-    try:
-        root = ET.fromstring(UI_XML)
-        edits = [el for el in root.iter('node') if 'EditText' in (el.get('class') or '')]
-    except ET.ParseError:
-        edits = []
-    if len(edits) < 2:
-        snap('signin-fields-missing'); dump_logcat()
-        fail(f'expected >=2 EditText fields, found {len(edits)}')
+
+    def edits_now():
+        try:
+            root = ET.fromstring(UI_XML)
+            return [el for el in root.iter('node')
+                    if 'EditText' in (el.get('class') or '')]
+        except ET.ParseError:
+            return []
+
     def center(el):
         m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', el.get('bounds') or '')
         x1, y1, x2, y2 = map(int, m.groups())
         return (x1 + x2) // 2, (y1 + y2) // 2
-    x, y = center(edits[0]); tap_xy(x, y); time.sleep(0.8); type_text(EMAIL)
-    x, y = center(edits[1]); tap_xy(x, y); time.sleep(0.8); type_text(PASSWORD)
-    time.sleep(0.5); dismiss_keyboard(); time.sleep(0.5)
-    # Verify the input actually landed — input text can drop characters.
-    ui_dump()
-    try:
-        root = ET.fromstring(UI_XML)
-        vals = [(el.get('text') or '')[:60] for el in root.iter('node')
-                if 'EditText' in (el.get('class') or '')]
-        note(f'field contents after typing: email_field={vals[0] if vals else "?"} '
-             f'| pw_len={len(vals[1]) if len(vals) > 1 else 0}')
-        if not vals or vals[0] != EMAIL:
-            note('email field mismatch — retrying via paste')
-            x, y = center(edits[0]); tap_xy(x, y); time.sleep(0.5)
-            sh('adb', 'shell', 'input', 'keyevent', '--longpress', '29', check=False)
-    except ET.ParseError:
-        pass
+
+    def fill_field(idx, value, label, masked=False):
+        """Tap field idx, clear, type, verify — the keyboard resize can move
+        fields mid-flow, so re-dump before every tap and verify after."""
+        for attempt in range(3):
+            ui_dump()
+            edits = edits_now()
+            if len(edits) <= idx:
+                time.sleep(2)
+                continue
+            x, y = center(edits[idx])
+            tap_xy(x, y)
+            time.sleep(0.6)
+            sh('adb', 'shell', 'input', 'keyevent', '123', check=False)  # MOVE_END
+            sh('adb', 'shell', 'input', 'keyevent', *(['67'] * 60), check=False)  # DEL x60
+            type_text(value)
+            time.sleep(0.6)
+            ui_dump()
+            edits = edits_now()
+            got = (edits[idx].get('text') or '') if len(edits) > idx else ''
+            ok = (len(got) >= len(value) - 1) if masked else (got == value)
+            note(f'{label} attempt {attempt + 1}: '
+                 f"{'len=' + str(len(got)) if masked else got!r} ok={ok}")
+            if ok:
+                return True
+        return False
+
+    if not fill_field(0, EMAIL, 'email'):
+        snap('signin-email'); dump_logcat()
+        fail('could not fill the email field')
+    # Close the IME before locating the password field (adjustResize moves it)
+    dismiss_keyboard(); time.sleep(0.8)
+    if not fill_field(1, PASSWORD, 'password', masked=True):
+        snap('signin-pw'); dump_logcat()
+        fail('could not fill the password field')
+    dismiss_keyboard(); time.sleep(0.5)
     snap('02-creds')
     if not tap_node(lambda t, d, c: t.strip().lower() in ('sign in', 'log in', 'login'), 'Sign in button', 15):
         snap('signin-no-btn'); dump_logcat()
