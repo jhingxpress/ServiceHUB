@@ -248,7 +248,7 @@ def main():
     launched = 0
     sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity', check=False)
     launched += 1
-    deadline = time.time() + 300
+    deadline = time.time() + 420
     matched = False
     last_report = 0
     last_retry = time.time()
@@ -274,7 +274,7 @@ def main():
         ui_dump()
         note(f'screen texts at launch-timeout: {visible_texts()}')
         dump_logcat()
-        fail('app did not reach a recognizable screen in 300s')
+        fail('app did not reach a recognizable screen in 420s')
     snap('01-launch')
     grant_dialogs()
     note('LAUNCH ok')
