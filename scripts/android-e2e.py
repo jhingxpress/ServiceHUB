@@ -129,6 +129,7 @@ def ui_wait_pred(pred, timeout_s, poll=3):
         ui_dump()
         if find_node(pred):
             return True
+        grant_dialogs()  # an ANR/permission dialog hides the target nodes
         time.sleep(poll)
     return False
 
@@ -309,12 +310,17 @@ def main():
 
     def fill_field(idx, value, label, masked=False):
         """Tap field idx, clear, type, verify — the keyboard resize can move
-        fields mid-flow, so re-dump before every tap and verify after."""
+        fields mid-flow, so re-dump before every tap and verify after.
+        An ANR dialog dumps only its own nodes (fields vanish), so clear
+        dialogs at the top of every attempt."""
         for attempt in range(3):
+            grant_dialogs()
             ui_dump()
             edits = edits_now()
             if len(edits) <= idx:
-                time.sleep(2)
+                note(f'{label} attempt {attempt + 1}: no EditText in dump '
+                     f'(texts={visible_texts(8)})')
+                time.sleep(3)
                 continue
             x, y = center(edits[idx])
             tap_xy(x, y)
