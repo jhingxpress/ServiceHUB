@@ -52,6 +52,7 @@ jobs:
     env:
       EXPO_PUBLIC_API_BASE: https://134.255.225.158:8443/api
       E2E_EMAIL: customer1@staging.servicehub.local
+      APK_PATH: android/app/build/outputs/apk/release/app-release.apk
       # Same anon vars as assembleDebug so the bundle is comparable.
       EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
       EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
@@ -110,15 +111,18 @@ jobs:
           echo "E2E_PASSWORD=$PW" >> "$GITHUB_ENV"
           rm -f seed.env
           echo "seed credential fetched"
-      - name: assembleDebug (staging backend)
+      - name: assembleRelease (staging backend, embedded bundle)
         working-directory: android
         run: |
           set -o pipefail
-          if ! bash ./gradlew :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log; then
+          # Release variant: the debug build is an expo-dev-client launcher
+          # that waits for a Metro server; release embeds the production JS
+          # bundle — the actual staging binary users would run.
+          if ! bash ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log; then
             (tail -30 /tmp/gradle.log || true) | while IFS= read -r l; do echo "::error::${l}"; done
             exit 1
           fi
-          ls -la app/build/outputs/apk/debug/
+          ls -la app/build/outputs/apk/release/
       - name: enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
