@@ -62,8 +62,8 @@ def fail(msg):
     except Exception:
         pass
     print(f"::error::{msg} || texts={texts} || top={top} "
-          f"|| api={api} || rn={rn} || dismissed={DISMISSED[-3:]}",
-          flush=True)
+          f"|| ime={ime_shown()} || api={api} || rn={rn} "
+          f"|| dismissed={DISMISSED[-3:]}", flush=True)
     dump_logcat()
     sys.exit(1)
 
@@ -140,10 +140,36 @@ def tap_node(pred, label, timeout_s=0, refresh=True, quiet=False):
                 return tap_node(pred, label, 0, refresh=False, quiet=quiet)
         return False
     x, y, name = node
-    sh('adb', 'shell', 'input', 'tap', str(x), str(y), check=False)
+    # The match may be a Text child — tap the smallest CLICKABLE node whose
+    # bounds contain the point, else the point itself. A non-clickable text
+    # node's center is not guaranteed to reach the touchable.
+    hit = click_target(x, y)
+    sh('adb', 'shell', 'input', 'tap', str(hit[0]), str(hit[1]), check=False)
     if not quiet:
-        note(f'tapped "{label}" ({name!r} at {x},{y})')
+        note(f'tapped "{label}" ({name!r} at {hit[0]},{hit[1]})')
     return True
+
+
+def click_target(x, y):
+    """Return (x,y) of the smallest clickable node containing the point."""
+    best = None
+    try:
+        root = ET.fromstring(UI_XML)
+        for el in root.iter('node'):
+            if el.get('clickable') != 'true':
+                continue
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                         el.get('bounds') or '')
+            if not m:
+                continue
+            x1, y1, x2, y2 = map(int, m.groups())
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                area = (x2 - x1) * (y2 - y1)
+                if best is None or area < best[0]:
+                    best = (area, (x1 + x2) // 2, (y1 + y2) // 2)
+    except ET.ParseError:
+        pass
+    return (best[1], best[2]) if best else (x, y)
 
 
 def ui_wait_pred(pred, timeout_s, poll=3):
@@ -191,7 +217,22 @@ def type_text(text):
 
 
 def dismiss_keyboard():
-    sh('adb', 'shell', 'input', 'keyevent', '111', check=False)  # ESC closes IME
+    # ESC doesn't reliably close AOSP's LatinIME; BACK is consumed by the IME
+    # first and hides it. Check mInputShown rather than assume.
+    sh('adb', 'shell', 'input', 'keyevent', '111', check=False)
+    time.sleep(0.5)
+    if ime_shown():
+        sh('adb', 'shell', 'input', 'keyevent', '4', check=False)  # BACK
+        time.sleep(0.5)
+
+
+def ime_shown():
+    try:
+        out = sh('adb', 'shell', 'dumpsys', 'input_method', timeout=30,
+                 check=False)
+        return 'mInputShown=true' in out
+    except Exception:
+        return False
 
 
 DISMISSED = []  # texts seen when auto-dismissing dialogs — the alert an
