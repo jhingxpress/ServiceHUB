@@ -148,9 +148,9 @@ def dismiss_keyboard():
 
 
 def grant_dialogs():
-    """Best-effort accept of permission dialogs."""
+    """Best-effort accept of permission + ANR/system dialogs."""
     for label in ['While using the app', 'Only this time', 'Allow', 'ALLOW',
-                  'Precise', 'OK']:
+                  'Precise', 'Wait', 'OK']:
         if tap_node(lambda t, d, c: t.strip().lower() == label.lower(), label):
             time.sleep(1)
 
@@ -217,11 +217,18 @@ def main():
     sh('adb', 'logcat', '-c', check=False)
 
     STAGE = 'LAUNCH'
+    # Let a cold-booted emulator settle — swiftshader keeps the launcher busy
+    # for a while and an early am start can hit a system ANR.
+    time.sleep(20)
+    grant_dialogs()
     note('launching app')
+    launched = 0
     sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity', check=False)
+    launched += 1
     deadline = time.time() + 300
     matched = False
     last_report = 0
+    last_retry = time.time()
     while time.time() < deadline and not matched:
         ui_dump()
         low = UI_XML.lower()
@@ -231,6 +238,13 @@ def main():
         if time.time() - last_report > 30:
             last_report = time.time()
             note(f'launch wait: texts={visible_texts(12)}')
+        # Re-fire the intent every 60s in case the first launch raced the
+        # launcher/system settling (ANR dismissed above).
+        if time.time() - last_retry > 60 and launched < 4:
+            sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity', check=False)
+            launched += 1
+            last_retry = time.time()
+            note(f'relaunch attempt {launched}')
         time.sleep(3)
     if not matched:
         snap('launch-timeout')
