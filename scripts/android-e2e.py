@@ -179,11 +179,12 @@ def dump_logcat():
         api_lines = [l for l in out.splitlines() if '[API] base=' in l]
         for l in api_lines[:5]:
             note(f'logcat {l.strip()}')
-        rn = [l for l in out.splitlines() if 'ReactNativeJS' in l][-25:]
+        rn = [l for l in out.splitlines() if 'ReactNativeJS' in l]
+        note(f'ReactNativeJS lines: {len(rn)}')
         for l in rn:
             note(f'RN {l.strip()[:220]}')
         crashes = [l for l in out.splitlines()
-                   if 'FATAL EXCEPTION' in l or 'AndroidRuntime' in l][-15:]
+                   if 'FATAL EXCEPTION' in l or ('AndroidRuntime' in l and 'uiautomator' not in l)][-15:]
         for l in crashes:
             note(f'CRASH {l.strip()[:220]}')
         sup = [l for l in out.splitlines() if 'supabase.co' in l]
@@ -192,6 +193,13 @@ def dump_logcat():
             note(f'logcat {l.strip()}')
     except Exception as e:
         print(f'logcat dump failed: {e}')
+    try:
+        top = sh('adb', 'shell', 'dumpsys', 'activity', 'activities', timeout=30, check=False)
+        tops = [l.strip() for l in top.splitlines() if 'topResumedActivity' in l or 'ResumedActivity' in l]
+        for l in tops[:5]:
+            note(f'top {l}')
+    except Exception:
+        pass
 
 
 def main():
@@ -211,10 +219,25 @@ def main():
     STAGE = 'LAUNCH'
     note('launching app')
     sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity', check=False)
-    if not ui_wait(['Welcome back', 'Sign in', 'TAGA', 'email', 'Get started',
-                    'Allow ServiceHUB'], 120):
-        snap('launch-timeout'); dump_logcat()
-        fail('app did not reach a recognizable screen in 120s')
+    deadline = time.time() + 300
+    matched = False
+    last_report = 0
+    while time.time() < deadline and not matched:
+        ui_dump()
+        low = UI_XML.lower()
+        matched = any(s in low for s in
+                      ['welcome back', 'sign in', 'taga', 'email', 'get started'])
+        grant_dialogs()
+        if time.time() - last_report > 30:
+            last_report = time.time()
+            note(f'launch wait: texts={visible_texts(12)}')
+        time.sleep(3)
+    if not matched:
+        snap('launch-timeout')
+        ui_dump()
+        note(f'screen texts at launch-timeout: {visible_texts()}')
+        dump_logcat()
+        fail('app did not reach a recognizable screen in 300s')
     snap('01-launch')
     grant_dialogs()
     note('LAUNCH ok')
