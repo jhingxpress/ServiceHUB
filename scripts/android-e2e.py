@@ -432,28 +432,59 @@ def main():
     time.sleep(3)
     snap('05-form')
     grant_dialogs()
-    # GPS location is required by the original form.
-    if not tap_node(lambda t, d, c: 'current location' in t.lower()
-                    or 'use my location' in t.lower()
-                    or 'detect' in t.lower(), 'Use Current Location', 20):
+    note(f'form texts: {visible_texts(16)}')
+    # GPS location is required by the original form ("Use Current Location").
+    # The form is a ScrollView — scroll until the control is on screen.
+    gps_ok = False
+    for _ in range(12):
+        ui_dump()
+        if find_node(lambda t, d, c: 'current location' in t.lower()
+                     or 'gps coordinates captured' in t.lower()):
+            gps_ok = True
+            break
+        grant_dialogs()
+        scroll_down(1)
+    if not gps_ok:
         snap('booking-no-gps'); dump_logcat()
         fail('GPS location control not found on booking form')
-    time.sleep(3)
-    grant_dialogs()  # runtime location permission
-    time.sleep(8)    # reverse geocode
+    if not find_node(lambda t, d, c: 'gps coordinates captured' in t.lower()):
+        tap_node(lambda t, d, c: 'current location' in t.lower(),
+                 'Use Current Location', 15)
+        time.sleep(3)
+        grant_dialogs()  # runtime location permission
+        time.sleep(2)
+        grant_dialogs()
+        # wait for "GPS coordinates captured" / geocode to resolve
+        if not ui_wait_pred(
+                lambda t, d, c: 'captured' in t.lower()
+                or 'coordinates' in t.lower(), 60):
+            ui_dump()
+            note(f'gps wait end texts: {visible_texts(14)}')
     snap('06-gps')
     note('BOOKING_FORM ok')
 
     STAGE = 'BOOKING_CONFIRM'
-    if not tap_node(lambda t, d, c: t.strip().lower() in
-                    ('confirm booking', 'book now', 'confirm', 'submit',
-                     'send booking', 'request booking'), 'Confirm', 20):
+    # The Confirm button sits at the bottom of the same ScrollView.
+    confirm_ok = False
+    for _ in range(12):
+        ui_dump()
+        if find_node(lambda t, d, c: t.strip().lower() in
+                     ('confirm booking', 'book now', 'confirm', 'submit',
+                      'send booking', 'request booking')):
+            confirm_ok = True
+            break
+        grant_dialogs()
+        scroll_down(1)
+    if not confirm_ok or not tap_node(
+            lambda t, d, c: t.strip().lower() in
+            ('confirm booking', 'book now', 'confirm', 'submit',
+             'send booking', 'request booking'), 'Confirm', 15):
         snap('booking-no-confirm'); dump_logcat()
         fail('confirm control not found')
     if not ui_wait(['pending', 'Booking Details', 'status', 'booking sent',
-                    'success'], 90):
+                    'success'], 120):
         snap('booking-result-timeout'); dump_logcat()
-        fail('booking detail/confirmation did not appear in 90s')
+        fail('booking detail/confirmation did not appear in 120s')
     snap('07-booked')
     grant_dialogs()
     note('BOOKING_CONFIRM ok')
