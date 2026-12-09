@@ -22,7 +22,7 @@ import * as Location from 'expo-location';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp, useNavigation, useRoute } from '@react-navigation/native';
 import { format } from 'date-fns/format';
-import { supabase } from '../../lib/supabase';
+import { supabase, isApiBackend } from '../../lib/supabase';
 import { validateImagePickerAsset } from '../../utils/fileValidation';
 import { useAuthStore } from '../../stores/authStore';
 import { COLORS, FONTS, SPACING, BORDER_RADIUS, SHADOWS } from '../../constants/theme';
@@ -43,6 +43,12 @@ interface SavedLocation {
   latitude: number;
   longitude: number;
   is_default: boolean;
+}
+
+function newClientKey(): string {
+  const c = (globalThis as any).crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  return `ck-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 function getSavedLocIcon(name: string): React.ComponentProps<typeof Ionicons>['name'] {
@@ -89,6 +95,12 @@ export default function BookingScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [detectingLocation, setDetectingLocation] = useState(false);
+  // One idempotency key per intentional submission (VPS backend only —
+  // hosted Supabase's bookings table has no client_key column). Reused
+  // verbatim across retries of an identical payload so a lost response
+  // replays instead of double-booking; re-minted whenever the details or
+  // the picked photos change, which makes each edit a new submission.
+  const attemptRef = useRef<{ key: string; sig: string } | null>(null);
   const [savedLocations, setSavedLocations] = useState<SavedLocation[]>([]);
   const [activeSavedLocId, setActiveSavedLocId] = useState<string | null>(null);
   const { showError, showSuccess } = useErrorHandler();
@@ -339,24 +351,38 @@ export default function BookingScreen() {
       // Upload photos to storage
       const photoUrls = await uploadPhotos();
 
+      const insertBody: Record<string, unknown> = {
+        customer_id: user.id,
+        provider_id: providerId,
+        service_id: serviceId ?? null,
+        scheduled_date: format(date, 'yyyy-MM-dd'),
+        scheduled_time: format(time, 'HH:mm:ss'),
+        location: location.trim(),
+        latitude: latRef.current,
+        longitude: lngRef.current,
+        booking_city: city.trim() || null,
+        booking_province: province.trim() || null,
+        notes: notes.trim() || null,
+        photo_urls: photoUrls,
+        total_amount: price ?? null,
+        status: 'pending',
+      };
+      if (isApiBackend) {
+        const sig = JSON.stringify({
+          p: providerId, s: serviceId ?? null,
+          d: insertBody.scheduled_date, t: insertBody.scheduled_time,
+          a: insertBody.location, c: insertBody.booking_city,
+          v: insertBody.booking_province, n: insertBody.notes, ph: photos,
+        });
+        if (attemptRef.current?.sig !== sig) {
+          attemptRef.current = { key: newClientKey(), sig };
+        }
+        insertBody.client_key = attemptRef.current!.key;
+      }
+
       const { data, error } = await supabase
         .from('bookings')
-        .insert({
-          customer_id: user.id,
-          provider_id: providerId,
-          service_id: serviceId ?? null,
-          scheduled_date: format(date, 'yyyy-MM-dd'),
-          scheduled_time: format(time, 'HH:mm:ss'),
-          location: location.trim(),
-          latitude: latRef.current,
-          longitude: lngRef.current,
-          booking_city: city.trim() || null,
-          booking_province: province.trim() || null,
-          notes: notes.trim() || null,
-          photo_urls: photoUrls,
-          total_amount: price ?? null,
-          status: 'pending',
-        })
+        .insert(insertBody)
         .select()
         .single();
 

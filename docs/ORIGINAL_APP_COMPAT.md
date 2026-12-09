@@ -12,7 +12,7 @@ Legend: ✅ works on VPS · ⚠️ degraded/stubbed · ❌ broken on web · 🚫
 |---|---|
 | `from(t).select` where t ∈ REST whitelist (users, categories, providers, services, service_images, service_options, provider_views, favorite_providers, reviews, saved_locations, availability, bookings, provider_checklist, provider_performance, provider_score, featured_requests, featured_payments, messages, notifications) | ✅ row-scoped server-side; filters/order/embeds client-side |
 | `from(t)` where t ∉ whitelist (provider_documents, provider_verification_logs, provider_categories, payments, reports, moderation_log, staff_action_log, booking_incident_reports, servicehub_tips, provider_stats, provider_platform_fees, provider_analytics, provider_live_locations, escalations, disputes) | 🚫 table not provisioned → empty |
-| `from('bookings').insert` | ✅ txn insert + provider notification + photo_urls claim; **no client_key** → lost-response retry duplicates (same as original hosted app) |
+| `from('bookings').insert` | ✅ txn insert + provider notification + photo_urls claim; **client_key contract honored**: same key + same payload → 200 original row; same key + changed details → 409; different key → separate booking. Keyless callers keep natural-key dedupe (2-min pending window) |
 | `from('bookings').update({status})` | ✅ transition matrix + auth + recipient notification in txn |
 | `from('notifications').insert` (client `createNotification`) | ✅ recipient must share booking; dedupes vs API-emitted notifications |
 | `from('notifications').update({is_read})` | ✅ caller-scoped, eq/type + data->>booking_id filters |
@@ -91,7 +91,7 @@ Legend: ✅ works on VPS · ⚠️ degraded/stubbed · ❌ broken on web · 🚫
 2. **Admin/staff RPCs silently no-op** — moderation actions appear to succeed but do nothing.
 3. **Realtime entirely stubbed** — badge counters, chat, booking status, moderation kick-out all require refetch. SSE/WebSocket slice needed.
 4. **Photo capability URLs (`?k=`)** approximate the original public bucket; revoke-on-leak = rotate key. Original bucket was *fully* public — staging is stricter for bearer requests (party check) but any holder of the URL can fetch.
-5. **REST bookings insert dedupes on natural key** — advisory-lock + pending-window match returns the original booking on retry (no dup booking/notification); Lite path uses explicit `client_key`.
+5. **REST bookings insert idempotency** — with `client_key` (original app now sends one per intentional submission; retries reuse it, any field change re-mints): replay → original booking, changed details → 409, distinct keys → distinct bookings. **Without a key** (older builds, Lite, other callers): natural-key dedupe on (customer, provider, service, schedule, address) within a 2-min pending window — same payload returns the existing row; a deliberately *different* payload still inserts.
 6. **Non-booking notifications 403** — `createNotification` outside a booking context (KYC, tips, featured) is rejected; createNotification swallows errors so screens don't break, but recipients never see them.
 7. **Chat image messages** render only when `image_url` was uploaded in-session or stored as capability URL.
 

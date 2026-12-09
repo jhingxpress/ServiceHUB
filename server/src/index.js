@@ -604,37 +604,71 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
   if (table === 'bookings') {
     if (req.user.role !== 'customer') return reply.code(403).send({ error: 'customers only' });
     const client = await pool.connect();
+    // Same "did I book the same thing?" comparison the insert uses — applied
+    // to a client_key replay so a reused key with changed details is a 409.
+    const sameBooking = (bookingId) => client.query(
+      `SELECT (b.provider_id IS NOT DISTINCT FROM $2)
+          AND (b.service_id IS NOT DISTINCT FROM $3)
+          AND COALESCE(b.address,'') = $4
+          AND COALESCE(b.notes,'') = $5
+          AND (b.scheduled_at IS NOT DISTINCT FROM
+             COALESCE($6::timestamptz, ($7::date + $8::time)::timestamptz)) AS same
+         FROM bookings b WHERE b.id=$1`,
+      [bookingId, body.provider_id || null, body.service_id || null,
+       body.address || body.location || '', body.notes || '',
+       body.scheduled_at || null, body.scheduled_date || null, body.scheduled_time || null]);
+    const replayOrConflict = async (client, existing) => {
+      const { rows: [{ same }] } = await sameBooking(existing.id);
+      await client.query('COMMIT');
+      if (same) return reply.code(200).send({ rows: [existing] });
+      return reply.code(409).send({ error: 'client_key reused with different booking' });
+    };
     try {
       await client.query('BEGIN');
-      // Retry-after-lost-response safety for the original app's plain insert:
-      // serialize on the booking's natural key, then return the existing
-      // pending row instead of duplicating booking + notification.
-      await client.query(
-        'SELECT pg_advisory_xact_lock(hashtext($1))',
-        [`booking:${req.user.sub}:${body.provider_id}:${body.service_id || ''}:` +
-         `${body.scheduled_at || ''}:${body.scheduled_date || ''}:${body.scheduled_time || ''}:` +
-         `${body.address || body.location || ''}`]);
-      const { rows: [dup] } = await client.query(
-        `SELECT * FROM bookings WHERE customer_id=$1 AND provider_id=$2 AND status='pending'
-           AND created_at > now() - interval '2 minutes'
-           AND COALESCE(service_id::text,'') = COALESCE($3::text,'')
-           AND scheduled_at IS NOT DISTINCT FROM
-             COALESCE($4::timestamptz, ($5::date + $6::time)::timestamptz)
-           AND address = $7
-         ORDER BY created_at DESC LIMIT 1`,
-        [req.user.sub, body.provider_id, body.service_id || null,
-         body.scheduled_at || null, body.scheduled_date || null,
-         body.scheduled_time || null, body.address || body.location || '']);
-      if (dup) { await client.query('COMMIT'); return reply.code(200).send({ rows: [dup] }); }
+      const clientKey = typeof body.client_key === 'string' && body.client_key
+        ? body.client_key.slice(0, 128) : null;
+      if (clientKey) {
+        // Explicit idempotency key (POST /v1/bookings contract): serialize on
+        // the key, replay the original row on a lost-response retry, 409 when
+        // the same key carries different details.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',
+          [`booking-key:${req.user.sub}:${clientKey}`]);
+        const { rows: [existing] } = await client.query(
+          'SELECT * FROM bookings WHERE customer_id=$1 AND client_key=$2',
+          [req.user.sub, clientKey]);
+        if (existing) return await replayOrConflict(client, existing);
+      } else {
+        // Keyless legacy clients (older app builds, Lite): natural-key dedupe
+        // — serialize on the booking's natural key, then return the existing
+        // pending row instead of duplicating booking + notification.
+        await client.query(
+          'SELECT pg_advisory_xact_lock(hashtext($1))',
+          [`booking:${req.user.sub}:${body.provider_id}:${body.service_id || ''}:` +
+           `${body.scheduled_at || ''}:${body.scheduled_date || ''}:${body.scheduled_time || ''}:` +
+           `${body.address || body.location || ''}`]);
+        const { rows: [dup] } = await client.query(
+          `SELECT * FROM bookings WHERE customer_id=$1 AND provider_id=$2 AND status='pending'
+             AND created_at > now() - interval '2 minutes'
+             AND COALESCE(service_id::text,'') = COALESCE($3::text,'')
+             AND scheduled_at IS NOT DISTINCT FROM
+               COALESCE($4::timestamptz, ($5::date + $6::time)::timestamptz)
+             AND address = $7
+           ORDER BY created_at DESC LIMIT 1`,
+          [req.user.sub, body.provider_id, body.service_id || null,
+           body.scheduled_at || null, body.scheduled_date || null,
+           body.scheduled_time || null, body.address || body.location || '']);
+        if (dup) { await client.query('COMMIT'); return reply.code(200).send({ rows: [dup] }); }
+      }
       const { rows: [b] } = await client.query(
         `INSERT INTO bookings(customer_id,provider_id,service_id,scheduled_at,scheduled_date,
            scheduled_time,address,location,latitude,longitude,booking_city,booking_province,
-           photo_urls,notes,total_amount,price,status)
+           photo_urls,notes,total_amount,price,status,client_key)
          VALUES($1,$2,$3,
            COALESCE($4::timestamptz, ($5::date + $6::time)::timestamptz),
            COALESCE($5::date, $4::timestamptz::date),
            COALESCE($6::time, $4::timestamptz::time),
-           $7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,'pending'))
+           $7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,'pending'),$18)
+         ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING
          RETURNING *`,
         [req.user.sub, body.provider_id, body.service_id || null, body.scheduled_at || null,
          body.scheduled_date || null, body.scheduled_time || null,
@@ -642,7 +676,15 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
          body.latitude || null, body.longitude || null,
          body.booking_city || null, body.booking_province || null,
          body.photo_urls || null, body.notes || '', body.total_amount || null,
-         body.price || body.total_amount || null, body.status]);
+         body.price || body.total_amount || null, body.status, clientKey]);
+      if (!b) {
+        // Lost the insert race to a request that committed between our lock
+        // check and the insert — treat it exactly like a replay.
+        const { rows: [existing] } = await client.query(
+          'SELECT * FROM bookings WHERE customer_id=$1 AND client_key=$2',
+          [req.user.sub, clientKey]);
+        return await replayOrConflict(client, existing);
+      }
       // Claim pre-booking uploads whose capability URLs appear in photo_urls
       // (the original app stores getPublicUrl output verbatim there).
       const photoIds = (Array.isArray(body.photo_urls) ? body.photo_urls : [])

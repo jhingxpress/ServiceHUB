@@ -187,6 +187,19 @@ RB_RETRY=$(curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -
 ck "REST booking retry returns same id" "$(echo "$RB_RETRY" | J "['rows'][0]['id']")" "$RBID"
 ck "retry did not add a notification" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n['type']=='booking_created'))")" 1
 ck "REST booking changed payload is a new booking" "$(curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"provider_id\":\"$PROV\",\"location\":\"smoke REST changed\",\"scheduled_date\":\"2026-02-01\",\"scheduled_time\":\"10:00:00\"}" | python3 -c "import sys,json;d=json.load(sys.stdin);r=d['rows'][0];print(r['id'] != '$RBID' and r['status']=='pending')")" True
+# client_key contract on the REST path — same semantics as POST /v1/bookings:
+# replay returns the original booking, changed details with the same key 409,
+# and a different key intentionally creates a separate booking.
+CK1="smoke-ck-$RANDOM"
+RCK=$(curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"provider_id\":\"$PROV\",\"location\":\"smoke CK\",\"scheduled_date\":\"2026-02-02\",\"scheduled_time\":\"11:00:00\",\"client_key\":\"$CK1\"}")
+RCKID=$(echo "$RCK" | J "['rows'][0]['id']")
+ck "REST client_key insert" "$([ -n "$RCKID" ] && [ "$RCKID" != None ] && echo yes)" yes
+RCK_REPLAY=$(curl -s -w '\n%{http_code}' -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"provider_id\":\"$PROV\",\"location\":\"smoke CK\",\"scheduled_date\":\"2026-02-02\",\"scheduled_time\":\"11:00:00\",\"client_key\":\"$CK1\"}")
+ck "REST client_key replay same id" "$(echo "$RCK_REPLAY" | head -1 | J "['rows'][0]['id']")" "$RCKID"
+ck "REST client_key replay is 200" "$(echo "$RCK_REPLAY" | tail -1)" 200
+ck "REST client_key replay did not re-notify" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RCKID'))")" 1
+ck "REST client_key changed details -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"provider_id\":\"$PROV\",\"location\":\"smoke CK other\",\"scheduled_date\":\"2026-02-02\",\"scheduled_time\":\"11:00:00\",\"client_key\":\"$CK1\"}")" 409
+ck "REST different key -> separate booking" "$(curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"provider_id\":\"$PROV\",\"location\":\"smoke CK\",\"scheduled_date\":\"2026-02-02\",\"scheduled_time\":\"11:00:00\",\"client_key\":\"$CK1-b\"}" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['rows'][0]['id'] != '$RCKID')")" True
 # REST notifications: client-side createNotification dedupes vs API-emitted
 # notifications; a non-party recipient is refused.
 NR=$(curl -s -X POST $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"user_id\":\"$PROV\",\"type\":\"booking_submitted\",\"title\":\"dup\",\"body\":\"dup\",\"data\":{\"booking_id\":\"$RBID\"}}")

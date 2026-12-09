@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Drive the ServiceHUB staging APK through the original booking flow on an
+Android emulator via adb + uiautomator. Each stage emits a GitHub ::notice
+annotation and captures artifacts (logcat, screencaps, UI dumps) under
+artifacts/ so failures are diagnosable without re-running.
+
+Stages: LAUNCH -> SIGNIN -> DASHBOARD -> BOOKING_OPEN -> BOOKING_FORM ->
+BOOKING_CONFIRM. A stage marked FAIL stops the run (exit 1); evidence is
+uploaded either way.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+ART = 'artifacts'
+os.makedirs(ART, exist_ok=True)
+
+APK = os.environ.get('APK_PATH', 'android/app/build/outputs/apk/debug/app-debug.apk')
+PKG = 'com.servicehub.app'
+EMAIL = os.environ.get('E2E_EMAIL', '')
+PASSWORD = os.environ.get('E2E_PASSWORD', '')
+
+STAGE = 'BOOT'
+
+
+def sh(*args, timeout=60, check=True):
+    r = subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{args} -> {r.returncode}: {r.stderr[:400]}")
+    return r.stdout
+
+
+def note(msg):
+    print(f"::notice::{msg}", flush=True)
+
+
+def fail(msg):
+    print(f"::error::{msg}", flush=True)
+    snap(f'{STAGE}-fail')
+    dump_logcat()
+    sys.exit(1)
+
+
+def snap(name):
+    try:
+        sh('adb', 'shell', 'screencap', '-p', f'/sdcard/{name}.png', check=False)
+        sh('adb', 'pull', f'/sdcard/{name}.png', f'{ART}/{name}.png', check=False)
+    except Exception:
+        pass
+    try:
+        open(f'{ART}/{name}.xml', 'w').write(UI_XML or '')
+    except Exception:
+        pass
+
+
+UI_XML = ''
+
+
+def ui_dump(retries=3):
+    global UI_XML
+    for _ in range(retries):
+        try:
+            sh('adb', 'shell', 'uiautomator', 'dump', '/sdcard/ui.xml', timeout=30)
+            out = sh('adb', 'shell', 'cat', '/sdcard/ui.xml', timeout=30)
+            if '<hierarchy' in out:
+                UI_XML = out
+                return UI_XML
+        except Exception:
+            pass
+        time.sleep(2)
+    return UI_XML
+
+
+def ui_wait(substrings, timeout_s, poll=3):
+    """Wait until any substring (case-insensitive) appears in the UI tree."""
+    if isinstance(substrings, str):
+        substrings = [substrings]
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        xml = ui_dump()
+        low = xml.lower()
+        if any(s.lower() in low for s in substrings):
+            return True
+        time.sleep(poll)
+    return False
+
+
+def find_node(pred):
+    try:
+        root = ET.fromstring(UI_XML)
+    except ET.ParseError:
+        return None
+    for el in root.iter('node'):
+        text = (el.get('text') or '').strip()
+        desc = (el.get('content-desc') or '').strip()
+        cls = el.get('class') or ''
+        bounds = el.get('bounds') or ''
+        if pred(text, desc, cls):
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', bounds)
+            if m:
+                x1, y1, x2, y2 = map(int, m.groups())
+                return ((x1 + x2) // 2, (y1 + y2) // 2, text or desc)
+    return None
+
+
+def tap_node(pred, label, timeout_s=0, refresh=True):
+    if refresh:
+        ui_dump()
+    node = find_node(pred)
+    if not node:
+        if timeout_s:
+            if ui_wait_pred(pred, timeout_s):
+                return tap_node(pred, label, 0, refresh=False)
+        return False
+    x, y, name = node
+    sh('adb', 'shell', 'input', 'tap', str(x), str(y), check=False)
+    note(f'tapped "{label}" ({name!r} at {x},{y})')
+    return True
+
+
+def ui_wait_pred(pred, timeout_s, poll=3):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        ui_dump()
+        if find_node(pred):
+            return True
+        time.sleep(poll)
+    return False
+
+
+def tap_xy(x, y):
+    sh('adb', 'shell', 'input', 'tap', str(x), str(y), check=False)
+
+
+def type_text(text):
+    # input text: escape shell-hostile chars for `adb shell` quoting
+    esc = text.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('`', '\\`')
+    sh('adb', 'shell', 'input', 'text', f'"{esc}"', check=False)
+
+
+def dismiss_keyboard():
+    sh('adb', 'shell', 'input', 'keyevent', '111', check=False)  # ESC closes IME
+
+
+def grant_dialogs():
+    """Best-effort accept of permission dialogs."""
+    for label in ['While using the app', 'Only this time', 'Allow', 'ALLOW',
+                  'Precise', 'OK']:
+        if tap_node(lambda t, d, c: t.strip().lower() == label.lower(), label):
+            time.sleep(1)
+
+
+def dump_logcat():
+    try:
+        out = sh('adb', 'logcat', '-d', '-t', '2000', timeout=60, check=False)
+        open(f'{ART}/logcat.txt', 'w').write(out)
+        api_lines = [l for l in out.splitlines() if '[API] base=' in l]
+        for l in api_lines:
+            note(f'logcat {l.strip()}')
+        sup = [l for l in out.splitlines() if 'supabase.co' in l]
+        note(f'logcat supabase.co lines: {len(sup)}')
+        for l in sup[:10]:
+            note(f'logcat {l.strip()}')
+    except Exception as e:
+        print(f'logcat dump failed: {e}')
+
+
+def main():
+    global STAGE
+    note('waiting for device')
+    sh('adb', 'wait-for-device', timeout=180)
+    sh('adb', 'shell', 'settings', 'get', 'global', 'animator_duration_scale', check=False)
+    # deterministic taps: kill animations
+    for k in ['window_animation_scale', 'transition_animation_scale', 'animator_duration_scale']:
+        sh('adb', 'shell', 'settings', 'put', 'global', k, '0', check=False)
+    sh('adb', 'emu', 'geo', 'fix', '120.9842', '14.5995', check=False)
+
+    note(f'installing {APK}')
+    sh('adb', 'install', '-r', '-d', APK, timeout=300)
+    sh('adb', 'logcat', '-c', check=False)
+
+    STAGE = 'LAUNCH'
+    note('launching app')
+    sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity', check=False)
+    if not ui_wait(['Welcome back', 'Sign in', 'TAGA', 'email', 'Get started',
+                    'Allow ServiceHUB'], 120):
+        snap('launch-timeout'); dump_logcat()
+        fail('app did not reach a recognizable screen in 120s')
+    snap('01-launch')
+    grant_dialogs()
+    note('LAUNCH ok')
+
+    STAGE = 'SIGNIN'
+    # Two EditTexts (email, password). Tap each and type.
+    if not ui_wait_pred(lambda t, d, c: 'EditText' in c, 60):
+        snap('signin-no-fields'); dump_logcat()
+        fail('no EditText fields on login screen')
+    ui_dump()
+    try:
+        root = ET.fromstring(UI_XML)
+        edits = [el for el in root.iter('node') if 'EditText' in (el.get('class') or '')]
+    except ET.ParseError:
+        edits = []
+    if len(edits) < 2:
+        snap('signin-fields-missing'); dump_logcat()
+        fail(f'expected >=2 EditText fields, found {len(edits)}')
+    def center(el):
+        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', el.get('bounds') or '')
+        x1, y1, x2, y2 = map(int, m.groups())
+        return (x1 + x2) // 2, (y1 + y2) // 2
+    x, y = center(edits[0]); tap_xy(x, y); time.sleep(0.8); type_text(EMAIL)
+    x, y = center(edits[1]); tap_xy(x, y); time.sleep(0.8); type_text(PASSWORD)
+    time.sleep(0.5); dismiss_keyboard(); time.sleep(0.5)
+    snap('02-creds')
+    if not tap_node(lambda t, d, c: t.strip().lower() in ('sign in', 'log in', 'login'), 'Sign in button', 15):
+        snap('signin-no-btn'); dump_logcat()
+        fail('could not find the Sign in button')
+    note('SIGNIN submitted')
+
+    STAGE = 'DASHBOARD'
+    if not ui_wait(['Search', 'Categories', 'Dashboard', 'Good morning',
+                    'Bookings', 'Services near', 'Home'], 180):
+        snap('dashboard-timeout'); dump_logcat()
+        fail('dashboard did not appear within 180s of sign-in')
+    snap('03-dashboard')
+    grant_dialogs()
+    note('DASHBOARD ok')
+
+    STAGE = 'BOOKING_OPEN'
+    # Home shows category chips + provider cards. Try a provider/service entry.
+    opened = False
+    for target in ['Plumbing', 'Cleaning', 'Electrical', 'Aircon', 'Carpentry',
+                   'View all', 'See all']:
+        if tap_node(lambda t, d, c, s=target: s.lower() in t.lower(), target):
+            opened = True
+            break
+    if not opened:
+        # tap the first clickable non-tab content node as a fallback
+        ui_dump()
+        try:
+            root = ET.fromstring(UI_XML)
+            for el in root.iter('node'):
+                if (el.get('clickable') == 'true' and el.get('text')):
+                    m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', el.get('bounds') or '')
+                    if m:
+                        x1, y1, x2, y2 = map(int, m.groups())
+                        if y1 > 300 and (y2 - y1) < 400:  # main content area
+                            tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
+                            note(f'fallback tap on {el.get("text")!r}')
+                            opened = True
+                            break
+        except ET.ParseError:
+            pass
+    time.sleep(4)
+    snap('04-storefront')
+    if not tap_node(lambda t, d, c: 'book' in t.lower(), 'Book', 20):
+        snap('booking-no-book-btn'); dump_logcat()
+        fail('could not reach a Book button')
+    note('BOOKING_OPEN ok')
+
+    STAGE = 'BOOKING_FORM'
+    time.sleep(3)
+    snap('05-form')
+    grant_dialogs()
+    # GPS location is required by the original form.
+    if not tap_node(lambda t, d, c: 'current location' in t.lower()
+                    or 'use my location' in t.lower()
+                    or 'detect' in t.lower(), 'Use Current Location', 20):
+        snap('booking-no-gps'); dump_logcat()
+        fail('GPS location control not found on booking form')
+    time.sleep(3)
+    grant_dialogs()  # runtime location permission
+    time.sleep(8)    # reverse geocode
+    snap('06-gps')
+    note('BOOKING_FORM ok')
+
+    STAGE = 'BOOKING_CONFIRM'
+    if not tap_node(lambda t, d, c: t.strip().lower() in
+                    ('confirm booking', 'book now', 'confirm', 'submit',
+                     'send booking', 'request booking'), 'Confirm', 20):
+        snap('booking-no-confirm'); dump_logcat()
+        fail('confirm control not found')
+    if not ui_wait(['pending', 'Booking Details', 'status', 'booking sent',
+                    'success'], 90):
+        snap('booking-result-timeout'); dump_logcat()
+        fail('booking detail/confirmation did not appear in 90s')
+    snap('07-booked')
+    grant_dialogs()
+    note('BOOKING_CONFIRM ok')
+
+    dump_logcat()
+    sh('adb', 'shell', 'am', 'force-stop', PKG, check=False)
+    note('E2E complete: launch + signin + dashboard + booking against staging')
+    sys.exit(0)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        dump_logcat()
+        snap('exception')
+        fail(f'unexpected: {e}')

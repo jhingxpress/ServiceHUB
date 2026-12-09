@@ -5,14 +5,14 @@ import { createClient } from '@supabase/supabase-js';
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL as string;
 const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY as string;
 
-// On web, EXPO_PUBLIC_API_BASE points the app at the self-hosted ServiceHub
-// API (same-origin '/api' path, proxied by the preview nginx). Mobile and
-// web builds without it keep using hosted Supabase unchanged.
-import { Platform } from 'react-native';
+// EXPO_PUBLIC_API_BASE points the app at the self-hosted ServiceHub API
+// (web: same-origin '/api' path proxied by the preview nginx; native staging
+// builds: the absolute staging URL). Builds without it keep using hosted
+// Supabase unchanged — production mobile never sets the variable.
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { apiFacade } from './apiFacade';
 
-const useApiBackend = Platform.OS === 'web' && !!process.env.EXPO_PUBLIC_API_BASE;
+const useApiBackend = !!process.env.EXPO_PUBLIC_API_BASE;
 
 // Only warn when the real Supabase client would actually be created; the
 // staging web build intentionally ships without hosted-Supabase vars.

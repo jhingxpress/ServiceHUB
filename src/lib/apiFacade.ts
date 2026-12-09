@@ -17,14 +17,35 @@ let session: Session | null = null;
 const listeners: Listener[] = [];
 
 const webStorage = (): any => (globalThis as any).localStorage;
+// On native the facade keeps a synchronous in-memory mirror, write-through
+// to AsyncStorage so sessions survive restarts there too (the mirror is
+// preloaded below; reads stay sync to preserve the store contract).
+const memStore: Record<string, string> = {};
+if (Platform.OS !== 'web') {
+  try {
+    const AsyncStorage = require('@react-native-async-storage/async-storage').default;
+    AsyncStorage.getItem(STORE_KEY)
+      .then((v: string | null) => { if (v != null) memStore[STORE_KEY] = v; })
+      .catch(() => {});
+  } catch { /* AsyncStorage unavailable — in-memory sessions only */ }
+}
+const nativeSet = (k: string, v: string | null) => {
+  try {
+    const AsyncStorage = require('@react-native-async-storage/async-storage').default;
+    if (v == null) AsyncStorage.removeItem(k).catch(() => {});
+    else AsyncStorage.setItem(k, v).catch(() => {});
+  } catch { /* in-memory only */ }
+};
 const store = {
   getItem: (k: string) =>
-    Platform.OS === 'web' ? webStorage()?.getItem(k) ?? null : null,
+    Platform.OS === 'web' ? webStorage()?.getItem(k) ?? null : memStore[k] ?? null,
   setItem: (k: string, v: string) => {
     if (Platform.OS === 'web') webStorage()?.setItem(k, v);
+    else { memStore[k] = v; nativeSet(k, v); }
   },
   removeItem: (k: string) => {
     if (Platform.OS === 'web') webStorage()?.removeItem(k);
+    else { delete memStore[k]; nativeSet(k, null); }
   },
 };
 
@@ -510,3 +531,7 @@ const facade: any = {
 
 export const apiFacade = facade;
 export const isApiBackend = Platform.OS === 'web' && !!process.env.EXPO_PUBLIC_API_BASE;
+
+// Logged once at module init — logcat evidence of which backend a native
+// build contacts ('[API] base=' + API_BASE).
+if (Platform.OS !== 'web') console.log('[API] base=' + API_BASE);
