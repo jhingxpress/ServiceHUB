@@ -542,10 +542,33 @@ def main():
     snap('04-storefront')
     ui_dump()
     note(f'storefront texts: {visible_texts(16)}')
-    if not tap_node(lambda t, d, c: t.strip().lower() in
-                    ('book service', 'book now', 'book'), 'Book', 25):
-        snap('booking-no-book-btn'); dump_logcat()
-        fail('could not reach a Book button')
+    # Tap Book and VERIFY navigation — ServiceDetail.handleBook silently
+    # returns while provider data is still loading (provider == null), so a
+    # tap that lands too early is a no-op. Retry until the form appears.
+    nav_ok = False
+    for attempt in range(5):
+        if not tap_node(lambda t, d, c: t.strip().lower() in
+                        ('book service', 'book now', 'book'), 'Book', 20):
+            snap('booking-no-book-btn'); dump_logcat()
+            fail('could not reach a Book button')
+        # Wait for the booking form's own markers
+        for _ in range(6):
+            ui_dump()
+            low = UI_XML.lower()
+            if 'where should the service' in low or \
+                    ('book service' in low and 'date' in low) or \
+                    'gps' in low or 'location' in low:
+                nav_ok = True
+                break
+            time.sleep(1.5)
+        if nav_ok:
+            break
+        note(f'Book tap attempt {attempt + 1}: still on detail '
+             f'(texts={visible_texts(8)}) — retrying')
+        time.sleep(4)
+    if not nav_ok:
+        snap('booking-no-nav'); dump_logcat()
+        fail('Book button tapped but booking form never opened')
     note('BOOKING_OPEN ok')
 
     STAGE = 'BOOKING_FORM'
