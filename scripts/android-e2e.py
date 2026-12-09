@@ -143,6 +143,7 @@ def wait_with_reports(substrings, timeout_s, report_every=15):
         low = UI_XML.lower()
         if any(s.lower() in low for s in substrings):
             return True, visible_texts()
+        grant_dialogs()  # permission/ANR dialogs block the target screen too
         # Surface error/alert text immediately
         alerts = [t for t in visible_texts()
                   if any(w in t.lower() for w in ('failed', 'error', 'denied', 'locked'))]
