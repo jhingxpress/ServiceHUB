@@ -350,33 +350,64 @@ def main():
     note('DASHBOARD ok')
 
     STAGE = 'BOOKING_OPEN'
-    # Home shows category chips + provider cards. Try a provider/service entry.
-    opened = False
-    for target in ['Plumbing', 'Cleaning', 'Electrical', 'Aircon', 'Carpentry',
-                   'View all', 'See all']:
-        if tap_node(lambda t, d, c, s=target: s.lower() in t.lower(), target):
-            opened = True
-            break
-    if not opened:
-        # tap the first clickable non-tab content node as a fallback
+    # Home -> "Top Providers" section -> See all -> ProviderList -> first
+    # provider card -> ProviderStorefront -> "Book Service". Scroll until the
+    # section is on screen.
+    def scroll_down(times=1):
+        for _ in range(times):
+            sh('adb', 'shell', 'input', 'swipe', '540', '1600', '540', '700', '350', check=False)
+            time.sleep(1.2)
+
+    reached = False
+    for _ in range(10):  # scroll-and-seek loop
         ui_dump()
-        try:
-            root = ET.fromstring(UI_XML)
-            for el in root.iter('node'):
-                if (el.get('clickable') == 'true' and el.get('text')):
-                    m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', el.get('bounds') or '')
+        low = UI_XML.lower()
+        if 'book service' in low or '>book<' in low:
+            reached = True
+            break
+        # tap a provider card if its texts look present (rating + ₱ rate)
+        if 'top providers' in low or 'see all' in low:
+            # prefer the last "See all" (Top Providers section)
+            try:
+                root = ET.fromstring(UI_XML)
+                targets = [el for el in root.iter('node')
+                           if (el.get('text') or '').strip().lower() == 'see all']
+                if targets:
+                    m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                                 targets[-1].get('bounds') or '')
                     if m:
                         x1, y1, x2, y2 = map(int, m.groups())
-                        if y1 > 300 and (y2 - y1) < 400:  # main content area
-                            tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
-                            note(f'fallback tap on {el.get("text")!r}')
-                            opened = True
-                            break
-        except ET.ParseError:
-            pass
+                        tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
+                        note('tapped last "See all" (Top Providers)')
+                        time.sleep(4)
+                        grant_dialogs()
+                        ui_dump()
+                        # ProviderList: first clickable card below the header
+                        root = ET.fromstring(UI_XML)
+                        for el in root.iter('node'):
+                            if el.get('clickable') != 'true':
+                                continue
+                            m2 = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                                          el.get('bounds') or '')
+                            if not m2:
+                                continue
+                            x1, y1, x2, y2 = map(int, m2.groups())
+                            if y1 > 350 and (y2 - y1) > 80:
+                                tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
+                                note(f'tapped first list card at y={y1}')
+                                time.sleep(5)
+                                break
+                        reached = True
+                        break
+            except ET.ParseError:
+                pass
+        scroll_down(1)
     time.sleep(4)
     snap('04-storefront')
-    if not tap_node(lambda t, d, c: 'book' in t.lower(), 'Book', 20):
+    ui_dump()
+    note(f'storefront texts: {visible_texts(16)}')
+    if not tap_node(lambda t, d, c: t.strip().lower() in
+                    ('book service', 'book now', 'book'), 'Book', 25):
         snap('booking-no-book-btn'); dump_logcat()
         fail('could not reach a Book button')
     note('BOOKING_OPEN ok')
