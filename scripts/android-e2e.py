@@ -334,6 +334,11 @@ def main():
     sh('adb', 'logcat', '-c', check=False)
 
     STAGE = 'LAUNCH'
+    # The Pixel Launcher repeatedly ANRs on google_apis runners and its dialog
+    # steals taps mid-type. Disable it outright — nothing returns to home.
+    for pkg in ['com.google.android.apps.nexuslauncher',
+                    'com.android.launcher3']:
+        sh('adb', 'shell', 'pm', 'disable-user', '--user', '0', pkg, check=False)
     # Let a cold-booted emulator settle — swiftshader keeps the launcher busy
     # for a while and an early am start can hit a system ANR.
     time.sleep(20)
