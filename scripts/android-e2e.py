@@ -311,9 +311,20 @@ def main():
     for k in ['window_animation_scale', 'transition_animation_scale', 'animator_duration_scale']:
         sh('adb', 'shell', 'settings', 'put', 'global', k, '0', check=False)
     sh('adb', 'emu', 'geo', 'fix', '120.9842', '14.5995', check=False)
+    # Location must be ON for expo-location — "unsatisfied device settings"
+    # error otherwise. HIGH_ACCURACY mode + gps/network providers.
+    sh('adb', 'shell', 'settings', 'put', 'secure', 'location_mode', '3', check=False)
+    sh('adb', 'shell', 'settings', 'put', 'secure',
+       'location_providers_allowed', 'gps,network', check=False)
 
     print(f'installing {APK}', flush=True)
     sh('adb', 'install', '-r', '-d', APK, timeout=300)
+    # Pre-grant runtime perms so the booking form's GPS request doesn't gate
+    # on a dialog mid-flow.
+    for perm in ['android.permission.ACCESS_FINE_LOCATION',
+                 'android.permission.ACCESS_COARSE_LOCATION',
+                 'android.permission.POST_NOTIFICATIONS']:
+        sh('adb', 'shell', 'pm', 'grant', PKG, perm, check=False)
     sh('adb', 'logcat', '-c', check=False)
 
     STAGE = 'LAUNCH'
