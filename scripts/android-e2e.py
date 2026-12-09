@@ -316,6 +316,23 @@ def main():
         out = sh('adb', 'emu', 'geo', 'fix', '120.9842', '14.5995', check=False)
         if out.strip():
             note(f'emu geo fix -> {out.strip()[:100]}')
+        # Test-provider route: GMS fused can ignore geo fix when network
+        # location is absent on emulators.
+        sh('adb', 'shell', 'cmd', 'location', 'providers',
+           'add-test-provider', 'gps', check=False)
+        sh('adb', 'shell', 'appops', 'set', PKG, 'android:mock_location',
+           'allow', check=False)
+        sh('adb', 'shell', 'cmd', 'location', 'providers',
+           'set-test-provider-enabled', 'gps', 'true', check=False)
+        sh('adb', 'shell', 'cmd', 'location', 'providers',
+           'set-test-provider-location', 'gps', '--location',
+           '14.5995:120.9842', check=False)
+        loc = sh('adb', 'shell', 'dumpsys', 'location', timeout=30,
+                 check=False)
+        last = [l.strip()[:140] for l in loc.splitlines()
+                if 'last' in l.lower() or 'gps' in l.lower()][:4]
+        if last:
+            note(f'location state: {last}')
     geo_fix()
     # Location must be ON for expo-location — "unsatisfied device settings"
     # error otherwise. HIGH_ACCURACY mode + gps/network providers.
