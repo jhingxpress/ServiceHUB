@@ -38,10 +38,20 @@ def note(msg):
 
 
 def fail(msg):
-    print(f"::error::{msg}", flush=True)
+    """Emit a ::error. GitHub only keeps the first ~10 notice annotations, so
+    the failure message itself must carry the screen state."""
     snap(f'{STAGE}-fail')
     ui_dump()
-    note(f'screen texts at failure: {visible_texts()}')
+    texts = visible_texts(20)
+    top = ''
+    try:
+        acts = sh('adb', 'shell', 'dumpsys', 'activity', 'activities',
+                  timeout=30, check=False)
+        tops = [l.strip() for l in acts.splitlines() if 'ResumedActivity' in l]
+        top = ' | '.join(tops[:2])
+    except Exception:
+        pass
+    print(f"::error::{msg} || texts={texts} || top={top}", flush=True)
     dump_logcat()
     sys.exit(1)
 
@@ -232,7 +242,7 @@ def dump_logcat():
 
 def main():
     global STAGE
-    note('waiting for device')
+    note('e2e start')
     sh('adb', 'wait-for-device', timeout=180)
     sh('adb', 'shell', 'settings', 'get', 'global', 'animator_duration_scale', check=False)
     # deterministic taps: kill animations
@@ -240,7 +250,7 @@ def main():
         sh('adb', 'shell', 'settings', 'put', 'global', k, '0', check=False)
     sh('adb', 'emu', 'geo', 'fix', '120.9842', '14.5995', check=False)
 
-    note(f'installing {APK}')
+    print(f'installing {APK}', flush=True)
     sh('adb', 'install', '-r', '-d', APK, timeout=300)
     sh('adb', 'logcat', '-c', check=False)
 
