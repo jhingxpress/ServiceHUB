@@ -310,7 +310,13 @@ def main():
     # deterministic taps: kill animations
     for k in ['window_animation_scale', 'transition_animation_scale', 'animator_duration_scale']:
         sh('adb', 'shell', 'settings', 'put', 'global', k, '0', check=False)
-    sh('adb', 'emu', 'geo', 'fix', '120.9842', '14.5995', check=False)
+    def geo_fix():
+        # Manila; fused provider samples this on request — re-apply before
+        # the GPS step as an early fix can go stale.
+        out = sh('adb', 'emu', 'geo', 'fix', '120.9842', '14.5995', check=False)
+        if out.strip():
+            note(f'emu geo fix -> {out.strip()[:100]}')
+    geo_fix()
     # Location must be ON for expo-location — "unsatisfied device settings"
     # error otherwise. HIGH_ACCURACY mode + gps/network providers.
     sh('adb', 'shell', 'settings', 'put', 'secure', 'location_mode', '3', check=False)
@@ -602,18 +608,24 @@ def main():
         snap('booking-no-gps'); dump_logcat()
         fail('GPS location control not found on booking form')
     if not find_node(lambda t, d, c: 'gps coordinates captured' in t.lower()):
-        tap_node(lambda t, d, c: 'current location' in t.lower(),
-                 'Use Current Location', 15)
-        time.sleep(3)
-        grant_dialogs()  # runtime location permission
-        time.sleep(2)
-        grant_dialogs()
-        # wait for "GPS coordinates captured" / geocode to resolve
-        if not ui_wait_pred(
-                lambda t, d, c: 'captured' in t.lower()
-                or 'coordinates' in t.lower(), 60):
+        for attempt in range(3):
             ui_dump()
-            note(f'gps wait end texts: {visible_texts(14)}')
+            if find_node(lambda t, d, c: 'captured' in t.lower()):
+                break  # already captured — don't re-tap (it toggles off)
+            geo_fix()  # a stale fix gives "location unavailable" — re-apply
+            tap_node(lambda t, d, c: 'current location' in t.lower(),
+                     'Use Current Location', 15)
+            time.sleep(3)
+            grant_dialogs()  # runtime location permission / error alerts
+            time.sleep(2)
+            grant_dialogs()
+            if ui_wait_pred(
+                    lambda t, d, c: 'captured' in t.lower()
+                    or 'coordinates' in t.lower(), 45):
+                break
+            ui_dump()
+            note(f'gps attempt {attempt + 1} ended: '
+                 f'{visible_texts(10)} dismissed={DISMISSED[-2:]}')
     snap('06-gps')
     note('BOOKING_FORM ok')
 
