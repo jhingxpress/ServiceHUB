@@ -216,7 +216,7 @@ export default function App() {
   const [loadWebFonts, setLoadWebFonts] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => setFontWaitExpired(true), 4000);
-    const f = setTimeout(() => setLoadWebFonts(true), 20000);
+    const f = setTimeout(() => setLoadWebFonts(true), 30000);
     return () => { clearTimeout(t); clearTimeout(f); };
   }, []);
   const fontsReady = Platform.OS === 'web' ? true : fontsLoaded || fontWaitExpired;
@@ -224,9 +224,10 @@ export default function App() {
   const handleNavigationReady = useCallback(() => {
     const initialRoute = navigationRef.current?.getCurrentRoute();
     diag('[NAV] Navigation ready — current route:', initialRoute?.name ?? 'unknown', 'params:', initialRoute?.params ?? null);
-    // Register fonts a beat after the first screen is usable so their
-    // downloads can't contend with startup data fetches on slow links.
-    setTimeout(() => setLoadWebFonts(true), 8000);
+    // Register fonts well after the first screen is usable so their
+    // downloads can't contend with startup data fetches on slow links
+    // (40KB/s cold loads still had two TTFs land mid-boot at +8s).
+    setTimeout(() => setLoadWebFonts(true), 20000);
   }, []);
 
   const handleNavigationStateChange = useCallback((state?: NavigationState) => {
