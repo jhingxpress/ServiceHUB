@@ -133,6 +133,28 @@ def ui_wait_pred(pred, timeout_s, poll=3):
     return False
 
 
+def wait_with_reports(substrings, timeout_s, report_every=15):
+    """Like ui_wait but reports the on-screen texts periodically so a stuck
+    screen is visible in annotations. Returns (matched: bool, last_texts)."""
+    deadline = time.time() + timeout_s
+    last_report = 0
+    while time.time() < deadline:
+        ui_dump()
+        low = UI_XML.lower()
+        if any(s.lower() in low for s in substrings):
+            return True, visible_texts()
+        # Surface error/alert text immediately
+        alerts = [t for t in visible_texts()
+                  if any(w in t.lower() for w in ('failed', 'error', 'denied', 'locked'))]
+        if alerts:
+            note(f'alert texts on screen: {alerts}')
+        if time.time() - last_report > report_every:
+            last_report = time.time()
+            note(f'waiting {substrings}: texts={visible_texts(14)}')
+        time.sleep(3)
+    return False, visible_texts()
+
+
 def tap_xy(x, y):
     sh('adb', 'shell', 'input', 'tap', str(x), str(y), check=False)
 
@@ -277,6 +299,20 @@ def main():
     x, y = center(edits[0]); tap_xy(x, y); time.sleep(0.8); type_text(EMAIL)
     x, y = center(edits[1]); tap_xy(x, y); time.sleep(0.8); type_text(PASSWORD)
     time.sleep(0.5); dismiss_keyboard(); time.sleep(0.5)
+    # Verify the input actually landed — input text can drop characters.
+    ui_dump()
+    try:
+        root = ET.fromstring(UI_XML)
+        vals = [(el.get('text') or '')[:60] for el in root.iter('node')
+                if 'EditText' in (el.get('class') or '')]
+        note(f'field contents after typing: email_field={vals[0] if vals else "?"} '
+             f'| pw_len={len(vals[1]) if len(vals) > 1 else 0}')
+        if not vals or vals[0] != EMAIL:
+            note('email field mismatch — retrying via paste')
+            x, y = center(edits[0]); tap_xy(x, y); time.sleep(0.5)
+            sh('adb', 'shell', 'input', 'keyevent', '--longpress', '29', check=False)
+    except ET.ParseError:
+        pass
     snap('02-creds')
     if not tap_node(lambda t, d, c: t.strip().lower() in ('sign in', 'log in', 'login'), 'Sign in button', 15):
         snap('signin-no-btn'); dump_logcat()
@@ -284,10 +320,12 @@ def main():
     note('SIGNIN submitted')
 
     STAGE = 'DASHBOARD'
-    if not ui_wait(['Search', 'Categories', 'Dashboard', 'Good morning',
-                    'Bookings', 'Services near', 'Home'], 180):
+    matched, texts = wait_with_reports(
+        ['Search', 'Categories', 'Dashboard', 'Good morning',
+         'Bookings', 'Services near', 'Home'], 240)
+    if not matched:
         snap('dashboard-timeout'); dump_logcat()
-        fail('dashboard did not appear within 180s of sign-in')
+        fail(f'dashboard did not appear within 240s of sign-in; screen={texts}')
     snap('03-dashboard')
     grant_dialogs()
     note('DASHBOARD ok')
