@@ -40,6 +40,8 @@ def note(msg):
 def fail(msg):
     print(f"::error::{msg}", flush=True)
     snap(f'{STAGE}-fail')
+    ui_dump()
+    note(f'screen texts at failure: {visible_texts()}')
     dump_logcat()
     sys.exit(1)
 
@@ -153,13 +155,37 @@ def grant_dialogs():
             time.sleep(1)
 
 
+def visible_texts(limit=40):
+    """What the current screen actually shows — for annotations."""
+    try:
+        root = ET.fromstring(UI_XML)
+        texts = []
+        for el in root.iter('node'):
+            v = (el.get('text') or el.get('content-desc') or '').strip()
+            cls = (el.get('class') or '').rsplit('.', 1)[-1]
+            if v and v not in texts:
+                texts.append(v)
+            elif 'EditText' in cls and 'input-field' not in texts:
+                texts.append(f'<{cls}>')
+        return texts[:limit]
+    except ET.ParseError:
+        return ['<unparseable ui dump>']
+
+
 def dump_logcat():
     try:
-        out = sh('adb', 'logcat', '-d', '-t', '2000', timeout=60, check=False)
+        out = sh('adb', 'logcat', '-d', timeout=120, check=False)
         open(f'{ART}/logcat.txt', 'w').write(out)
         api_lines = [l for l in out.splitlines() if '[API] base=' in l]
-        for l in api_lines:
+        for l in api_lines[:5]:
             note(f'logcat {l.strip()}')
+        rn = [l for l in out.splitlines() if 'ReactNativeJS' in l][-25:]
+        for l in rn:
+            note(f'RN {l.strip()[:220]}')
+        crashes = [l for l in out.splitlines()
+                   if 'FATAL EXCEPTION' in l or 'AndroidRuntime' in l][-15:]
+        for l in crashes:
+            note(f'CRASH {l.strip()[:220]}')
         sup = [l for l in out.splitlines() if 'supabase.co' in l]
         note(f'logcat supabase.co lines: {len(sup)}')
         for l in sup[:10]:
