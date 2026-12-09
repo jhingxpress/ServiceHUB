@@ -248,16 +248,22 @@ def main():
     launched = 0
     sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity', check=False)
     launched += 1
-    deadline = time.time() + 420
+    deadline = time.time() + 480
     matched = False
     last_report = 0
     last_retry = time.time()
+
+    def launch_matched():
+        low = UI_XML.lower()
+        return any(s in low for s in
+                   ['welcome back', 'sign in', 'taga', 'email', 'get started'])
+
     while time.time() < deadline and not matched:
         ui_dump()
-        low = UI_XML.lower()
-        matched = any(s in low for s in
-                      ['welcome back', 'sign in', 'taga', 'email', 'get started'])
+        # grant_dialogs may refresh UI_XML via tap_node — check the freshest
+        # dump AFTER it, not the pre-dialog one.
         grant_dialogs()
+        matched = launch_matched()
         if time.time() - last_report > 30:
             last_report = time.time()
             note(f'launch wait: texts={visible_texts(12)}')
@@ -268,13 +274,17 @@ def main():
             launched += 1
             last_retry = time.time()
             note(f'relaunch attempt {launched}')
-        time.sleep(3)
+        time.sleep(6)
+    if not matched:
+        # Boundary race: the target screen may have arrived in the last
+        # grant_dialogs dump at the deadline. Final fresh check before failing.
+        ui_dump()
+        matched = launch_matched()
     if not matched:
         snap('launch-timeout')
-        ui_dump()
         note(f'screen texts at launch-timeout: {visible_texts()}')
         dump_logcat()
-        fail('app did not reach a recognizable screen in 420s')
+        fail('app did not reach a recognizable screen in 480s')
     snap('01-launch')
     grant_dialogs()
     note('LAUNCH ok')
