@@ -329,9 +329,17 @@ def main():
             sh('adb', 'shell', 'input', 'keyevent', *(['67'] * 60), check=False)  # DEL x60
             type_text(value)
             time.sleep(0.6)
+            # The verify dump can race an ANR overlay — clear dialogs first,
+            # and a dump with zero fields is inconclusive, not a failure.
+            grant_dialogs()
             ui_dump()
             edits = edits_now()
-            got = (edits[idx].get('text') or '') if len(edits) > idx else ''
+            if len(edits) <= idx:
+                note(f'{label} attempt {attempt + 1}: verify dump has '
+                     f'{len(edits)} fields (texts={visible_texts(8)})')
+                time.sleep(2)
+                continue
+            got = edits[idx].get('text') or ''
             ok = (len(got) >= len(value) - 1) if masked else (got == value)
             note(f'{label} attempt {attempt + 1}: '
                  f"{'len=' + str(len(got)) if masked else got!r} ok={ok}")
