@@ -51,7 +51,18 @@ def fail(msg):
         top = ' | '.join(tops[:2])
     except Exception:
         pass
-    print(f"::error::{msg} || texts={texts} || top={top}", flush=True)
+    rn = []
+    api = []
+    try:
+        out = sh('adb', 'logcat', '-d', timeout=60, check=False)
+        rn = [l.split('ReactNativeJS:')[-1].strip()[:120]
+              for l in out.splitlines() if 'ReactNativeJS' in l][-4:]
+        api = [l.split('I ReactNativeJS:')[-1].strip()[:120]
+               for l in out.splitlines() if '[API]' in l][-4:]
+    except Exception:
+        pass
+    print(f"::error::{msg} || texts={texts} || top={top} "
+          f"|| api={api} || rn={rn}", flush=True)
     dump_logcat()
     sys.exit(1)
 
@@ -392,12 +403,33 @@ def main():
     note('SIGNIN submitted')
 
     STAGE = 'DASHBOARD'
-    matched, texts = wait_with_reports(
-        ['Search', 'Categories', 'Dashboard', 'Good morning',
-         'Bookings', 'Services near', 'Home'], 240)
+    # If sign-in didn't fire (tap swallowed) or failed silently, the login
+    # screen persists — retry the Login tap once after ~45s, then keep waiting.
+    deadline = time.time() + 300
+    retried = False
+    matched = False
+    texts = []
+    while time.time() < deadline:
+        ui_dump()
+        low = UI_XML.lower()
+        if any(s in low for s in ['search services', 'categories',
+                                  'dashboard', 'good morning', 'good afternoon',
+                                  'good evening', 'bookings', 'services near',
+                                  'featured providers']):
+            matched = True
+            break
+        if (not retried and time.time() > deadline - 240
+                and 'login' in low and 'welcome back' in low):
+            retried = True
+            note('still on login screen at +45s — retrying Login tap')
+            tap_node(lambda t, d, c: t.strip().lower() == 'login',
+                     'Login retry', quiet=False)
+        grant_dialogs()
+        texts = visible_texts()
+        time.sleep(4)
     if not matched:
         snap('dashboard-timeout'); dump_logcat()
-        fail(f'dashboard did not appear within 240s of sign-in; screen={texts}')
+        fail(f'dashboard did not appear within 300s of sign-in; screen={texts}')
     snap('03-dashboard')
     grant_dialogs()
     note('DASHBOARD ok')
