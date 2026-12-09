@@ -694,9 +694,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   signIn: async (email, password, captchaToken) => {
     set({ isLoading: true });
+    // console (not diag) so release builds emit the trace to logcat —
+    // native failures are otherwise invisible outside dev mode.
+    console.log('[AUTH] signIn start', email);
     try {
       diag('[TRACE][signIn] start', { email });
       const lockout = await checkLoginAllowed(email);
+      console.log('[AUTH] lockout check done', lockout.allowed);
       if (!lockout.allowed) {
         diag('[TRACE][signIn] blocked by lockout');
         throw new Error(lockout.error || 'Account temporarily locked. Please try again later.');
@@ -707,6 +711,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         options: captchaToken ? { captchaToken } : undefined,
       });
       diag('[TRACE][signIn] supabase response', { hasUser: !!data.user, hasSession: !!data.session, error: error?.message ?? null });
+      console.log('[AUTH] signIn response', { user: !!data.user, session: !!data.session, err: error?.message ?? null });
       if (error) {
         await logLoginAttempt(email, false);
         throw error;
@@ -738,6 +743,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         const expiresAt = data.session?.expires_at ? data.session.expires_at * 1000 : null;
         const { profile, providerProfile } = await syncUserProfile(data.user);
         diag('[TRACE][signIn] sync result', { profilePresent: !!profile, providerPresent: !!providerProfile, expiresAt });
+        console.log('[AUTH] profile sync', { profile: !!profile, provider: !!providerProfile });
         resetModerationAlert();
         const needsPasswordChange = profile?.must_change_password === true;
         set({
@@ -751,6 +757,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           subscribeToModerationRealtime(profile.id, get, set);
         }
       }
+    } catch (e) {
+      console.log('[AUTH] signIn threw', e instanceof Error ? e.message : String(e));
+      throw e;
     } finally {
       set({ isLoading: false });
     }
