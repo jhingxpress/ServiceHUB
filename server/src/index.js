@@ -762,6 +762,13 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
   }
   const col = INSERT_OWNER_COL[table];
   if (!col) return reply.code(403).send({ error: 'writes not allowed' });
+  // saved_locations: keep app/VPS column pairs in sync on write.
+  if (table === 'saved_locations') {
+    if (body.name !== undefined && body.label === undefined) body.label = body.name;
+    if (body.label !== undefined && body.name === undefined) body.name = body.label;
+    if (body.is_default !== undefined && body.is_primary === undefined) body.is_primary = body.is_default;
+    if (body.is_primary !== undefined && body.is_default === undefined) body.is_default = body.is_primary;
+  }
   const entries = Object.entries(body).filter(([k]) => k !== 'id' && k !== col);
   entries.push([col, req.user.sub]);
   const cols = entries.map(([k]) => `"${k}"`).join(',');
@@ -775,7 +782,8 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
 // Updates: bookings status transitions only (same rules as the typed route).
 fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) => {
   const { table } = req.params;
-  const { id, patch, filters } = req.body || {};
+  const { id, filters } = req.body || {};
+  let { patch } = req.body || {};
   if (table === 'notifications') {
     // The Expo app clears chat notifications via update({is_read:true}) with
     // eq filters — allow is_read flips on the caller's own rows only.
@@ -801,6 +809,12 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
                              'is_default', 'label', 'is_primary']);
     if (Object.keys(patch || {}).some((k) => !ALLOWED.has(k)))
       return reply.code(403).send({ error: 'unsupported patch' });
+    // Keep the app/VPS column pairs in sync whichever name the caller uses.
+    patch = { ...patch };
+    if ('is_default' in patch) patch.is_primary = patch.is_default;
+    if ('is_primary' in patch) patch.is_default = patch.is_primary;
+    if ('name' in patch) patch.label = patch.name;
+    if ('label' in patch) patch.name = patch.label;
     const sets = Object.keys(patch || {}).map(
       (k, i) => `"${k}"=$${i + 2}`).join(',');
     if (!sets) return reply.code(400).send({ error: 'empty patch' });
