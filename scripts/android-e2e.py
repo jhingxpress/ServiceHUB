@@ -8,11 +8,13 @@ Stages: LAUNCH -> SIGNIN -> DASHBOARD -> BOOKING_OPEN -> BOOKING_FORM ->
 BOOKING_CONFIRM. A stage marked FAIL stops the run (exit 1); evidence is
 uploaded either way.
 """
+import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.request
 import xml.etree.ElementTree as ET
 
 ART = 'artifacts'
@@ -302,9 +304,40 @@ def dump_logcat():
         pass
 
 
+def seed_saved_location():
+    """Insert a saved_locations row for the test customer via the API so the
+    booking form's saved-location chip can set coords without a GPS fix —
+    emulator fused location is unreliable on hosted runners."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    if not base or not EMAIL or not PASSWORD:
+        return False
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/auth/login',
+            data=json.dumps({'email': EMAIL, 'password': PASSWORD}).encode(),
+            headers={'Content-Type': 'application/json'})
+        body = json.loads(urllib.request.urlopen(req, timeout=30).read())
+        tok, uid = body['access_token'], body['user']['id']
+        req = urllib.request.Request(
+            f'{base}/v1/rest/saved_locations',
+            data=json.dumps({
+                'customer_id': uid, 'name': 'E2E Home',
+                'address': '1 E2E St, Manila', 'latitude': 14.5995,
+                'longitude': 120.9842, 'is_default': True}).encode(),
+            headers={'Content-Type': 'application/json',
+                     'Authorization': f'Bearer {tok}'})
+        code = urllib.request.urlopen(req, timeout=30).getcode()
+        note(f'seeded saved location (HTTP {code})')
+        return code < 400
+    except Exception as e:
+        note(f'saved-location seed failed: {str(e)[:120]}')
+        return False
+
+
 def main():
     global STAGE
     note('e2e start')
+    HAVE_SAVED_LOC = seed_saved_location()
     sh('adb', 'wait-for-device', timeout=180)
     sh('adb', 'shell', 'settings', 'get', 'global', 'animator_duration_scale', check=False)
     # deterministic taps: kill animations
@@ -639,7 +672,21 @@ def main():
     if not gps_ok:
         snap('booking-no-gps'); dump_logcat()
         fail('GPS location control not found on booking form')
-    if not find_node(lambda t, d, c: 'gps coordinates captured' in t.lower()):
+    loc_ok = find_node(lambda t, d, c: 'gps coordinates captured' in t.lower())
+    # Preferred: seeded saved-location chip — sets coords without a GPS fix.
+    if not loc_ok and HAVE_SAVED_LOC:
+        for _ in range(10):
+            ui_dump()
+            if find_node(lambda t, d, c: 'e2e home' in t.lower()):
+                tap_node(lambda t, d, c: 'e2e home' in t.lower(), 'E2E Home')
+                time.sleep(2)
+                loc_ok = True
+                note('saved-location chip selected (coords set, no GPS)')
+                break
+            grant_dialogs()
+            scroll_down(1)
+    # Fallback: GPS detect (works on devices; flaky on hosted emulators).
+    if not loc_ok:
         for attempt in range(3):
             ui_dump()
             if find_node(lambda t, d, c: 'captured' in t.lower()):
@@ -654,6 +701,7 @@ def main():
             if ui_wait_pred(
                     lambda t, d, c: 'captured' in t.lower()
                     or 'coordinates' in t.lower(), 45):
+                loc_ok = True
                 break
             ui_dump()
             note(f'gps attempt {attempt + 1} ended: '

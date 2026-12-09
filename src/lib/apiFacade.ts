@@ -408,6 +408,15 @@ function buildQuery(table: string) {
       if (status >= 400) return { data: null, error: { message: body.error || 'update failed', status } };
       return { data: state.single ? body.rows[0] || null : body.rows, error: null };
     }
+    if (state.method === 'DELETE') {
+      const id = (state.ops.find((o: any) => o.type === 'eq' && o.args[0] === 'id') || {}).args?.[1];
+      invalidateTable(table);
+      const { status, body } = await api(`/rest/${table}`, {
+        method: 'DELETE', body: JSON.stringify({ id }),
+      });
+      if (status >= 400) return { data: null, error: { message: body.error || 'delete failed', status } };
+      return { data: body, error: null };
+    }
     const rows = await rowsFor(table);
     const { all, items } = parseSelect(state.select || '*');
     const embeds = items.filter((i) => i.includes('('));

@@ -794,6 +794,28 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
       `UPDATE notifications SET is_read=true WHERE ${where} AND NOT is_read`, params);
     return { rows: [], marked: rowCount };
   }
+  if (table === 'saved_locations') {
+    // The original SavedLocationsScreen updates own rows by eq filters
+    // (id, customer_id, is_default). Allow the app columns only.
+    const ALLOWED = new Set(['name', 'address', 'latitude', 'longitude',
+                             'is_default', 'label', 'is_primary']);
+    if (Object.keys(patch || {}).some((k) => !ALLOWED.has(k)))
+      return reply.code(403).send({ error: 'unsupported patch' });
+    const sets = Object.keys(patch || {}).map(
+      (k, i) => `"${k}"=$${i + 2}`).join(',');
+    if (!sets) return reply.code(400).send({ error: 'empty patch' });
+    const params = [req.user.sub, ...Object.values(patch)];
+    let where = 'user_id=$1';
+    for (const f of filters || []) {
+      if (['id', 'customer_id', 'is_default'].includes(f.col)) {
+        params.push(f.val);
+        where += ` AND "${f.col}"=$${params.length}`;
+      }
+    }
+    const { rows } = await pool.query(
+      `UPDATE saved_locations SET ${sets} WHERE ${where} RETURNING *`, params);
+    return { rows };
+  }
   if (table !== 'bookings' || !id) return reply.code(403).send({ error: 'updates not allowed' });
   const target = patch.status;
   const transitions = req.user.role === 'provider' ? PROVIDER_TRANSITIONS
@@ -821,6 +843,18 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally { client.release(); }
+});
+
+// Deletes: saved_locations own rows only (SavedLocationsScreen.delete()).
+fastify.delete('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) => {
+  const { table } = req.params;
+  const { id } = req.body || {};
+  if (table !== 'saved_locations' || !id)
+    return reply.code(403).send({ error: 'deletes not allowed' });
+  const { rowCount } = await pool.query(
+    'DELETE FROM saved_locations WHERE id=$1 AND user_id=$2',
+    [id, req.user.sub]);
+  return { deleted: rowCount };
 });
 
 // RPCs the original screens call, implemented on the API; everything else
