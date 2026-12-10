@@ -341,6 +341,54 @@ def saved_locs_api_state(tok):
         return f'db_err={str(e)[:80]}'
 
 
+def api_delete_saved_loc(tok, name):
+    """Setup/diagnostic only: delete a saved_locations row by name."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    if not tok:
+        return False
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/rest/saved_locations',
+            headers={'Authorization': f'Bearer {tok}'})
+        rows = json.loads(urllib.request.urlopen(req, timeout=30).read()) \
+            .get('rows', [])
+        hit = next((r for r in rows
+                    if name.lower() in (r.get('name') or r.get('label') or '').lower()), None)
+        if not hit:
+            return False
+        req = urllib.request.Request(
+            f'{base}/v1/rest/saved_locations',
+            data=json.dumps({'id': hit['id']}).encode(),
+            headers={'Content-Type': 'application/json',
+                     'Authorization': f'Bearer {tok}'},
+            method='DELETE')
+        urllib.request.urlopen(req, timeout=30)
+        note(f'api-deleted saved loc {name} (id={hit["id"][:8]})')
+        return True
+    except Exception as e:
+        note(f'api delete failed: {str(e)[:120]}')
+        return False
+
+
+def tap_card_control(card_text, control_text, timeout=15):
+    """Tap the control node (exact text) closest below the card whose name
+    matches card_text — keeps multi-card screens from hitting the wrong row."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        ui_dump()
+        card_y = node_y(card_text)
+        if card_y != -1:
+            cands = [(x, y) for x, y, _n in find_all_nodes(
+                lambda t, d, c: t.strip().lower() == control_text.lower())
+                if card_y < y < card_y + 500]
+            if cands:
+                tap_xy(*min(cands, key=lambda p: p[1] - card_y))
+                return True
+        grant_dialogs()
+        time.sleep(1)
+    return False
+
+
 def reset_saved_locations(tok):
     """Delete every saved_locations row so the UI flow starts from the
     empty state. Setup only — create/edit/default/delete are driven
@@ -1033,6 +1081,54 @@ def main():
              f'{saved_locs_api_state(_tok)}')
     snap('09-default')
     note('SAVED_LOCS_DEFAULT ok (badge moved to E2E Work)')
+
+    # ── Failed switch keeps the old default (original UI) ────────────────
+    STAGE = 'SAVED_LOCS_DEFAULT_FAIL'
+    # Create a third card through the UI, delete its row via the API so the
+    # rendered card goes stale, then ask the UI to make it default. The
+    # PATCH must 404, the screen must alert, and E2E Work must stay default.
+    open_add_modal()
+    if not ui_wait_pred(lambda t, d, c: 'latitude' in t.lower(), 30):
+        snap('savedlocs-modal3'); dump_logcat()
+        fail('add modal did not open for temp location')
+    fill_loc_modal('E2E Temp', '5 E2E Tmp, Manila')
+    if not tap_bottom_text('add location', 'Add Location (save)'):
+        fail('add modal save button not found (temp)')
+    if not ui_wait(['e2e temp'], 60):
+        snap('savedlocs-temp-fail'); dump_logcat()
+        fail('temp location did not appear')
+    if not api_delete_saved_loc(_tok, 'E2E Temp'):
+        note('api delete of temp row failed — stale-card sub-test may pass '
+             'trivially if the row still exists')
+    if not tap_card_control('e2e temp', 'set default'):
+        snap('savedlocs-stale-tap'); dump_logcat()
+        fail('Set Default on the stale temp card not found')
+    if not ui_wait_pred(
+            lambda t, d, c: 'could not set default' in t.lower(), 30):
+        snap('savedlocs-noalert'); dump_logcat()
+        fail('failed default switch did not surface an error '
+             f'{saved_locs_api_state(_tok)}')
+    tap_node(lambda t, d, c: t.strip() == 'OK', 'dismiss error alert', 10)
+    # The refetch after the failed switch drops the stale card; E2E Work
+    # must still carry the Default badge.
+    for _ in range(15):
+        ui_dump()
+        if not find_node(lambda t, d, c: 'e2e temp' in t.lower()):
+            break
+        grant_dialogs()
+        time.sleep(3)
+    else:
+        snap('savedlocs-stale-card'); dump_logcat()
+        fail('deleted temp row still rendered after refetch')
+    badge_y = node_y_pred(lambda t, d, c: t.strip() == 'Default')
+    work_y = node_y('e2e work')
+    if badge_y == -1 or work_y == -1 or abs(badge_y - work_y) > 200:
+        snap('savedlocs-old-default-lost'); dump_logcat()
+        fail(f'previous default not preserved after failed switch '
+             f'(badge_y={badge_y} work_y={work_y}) '
+             f'{saved_locs_api_state(_tok)}')
+    snap('09b-default-fail')
+    note('SAVED_LOCS_DEFAULT_FAIL ok (404 alert shown, E2E Work still default)')
 
     STAGE = 'SAVED_LOCS_RESTART'
     back_to_dashboard()

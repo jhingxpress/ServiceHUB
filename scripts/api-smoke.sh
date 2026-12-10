@@ -271,6 +271,25 @@ ck "row A unchanged after rejected filters" "$(SLOCLIST | python3 -c "import sys
 # App-shaped calls keep working: eq filters on customer_id / is_default.
 curl -s -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_default\":false},\"filters\":[{\"col\":\"customer_id\",\"op\":\"eq\",\"val\":\"$ME1\"},{\"col\":\"is_default\",\"op\":\"eq\",\"val\":true}]}" > /dev/null
 ck "app-style filtered patch leaves no default" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for r in d['rows'] if r.get('is_default')))")" 0
+# Single-target requirement: a default-setting PATCH without an id scope
+# must be rejected — it would otherwise mark every owned row default.
+ck "default patch without id -> 400" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_default\":true},\"filters\":[{\"col\":\"customer_id\",\"op\":\"eq\",\"val\":\"$ME1\"}]}")" 400
+ck "still no default after unscoped patch" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for r in d['rows'] if r.get('is_default')))")" 0
+# Concurrent switches serialize on the owner lock: however they land,
+# exactly one row can be default afterwards.
+for _ in 1 2 3; do
+  curl -s -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SAID\",\"patch\":{\"is_default\":true}}" > /dev/null &
+  curl -s -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SBID\",\"patch\":{\"is_default\":true}}" > /dev/null &
+done
+wait
+ck "exactly one default after concurrent switches" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for r in d['rows'] if r.get('is_default')))")" 1
+ck "concurrent winner is A or B" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(r['id'] in ('$SAID','$SBID') for r in d['rows'] if r.get('is_default')))")" True
+# Notification mark-read call shapes the app actually sends (ChatRoomScreen
+# / NotificationCenterScreen / notificationStore): user_id + is_read eqs
+# must pass validation, not 403.
+ck "notif user_id+is_read filters -> 200" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_read\":true},\"filters\":[{\"col\":\"user_id\",\"op\":\"eq\",\"val\":\"$ME1\"},{\"col\":\"is_read\",\"op\":\"eq\",\"val\":false}]}")" 200
+ck "notif type filter -> 200" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_read\":true},\"filters\":[{\"col\":\"type\",\"op\":\"eq\",\"val\":\"chat_message\"}]}")" 200
+ck "notif rejected col still 403" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_read\":true},\"filters\":[{\"col\":\"title\",\"op\":\"eq\",\"val\":\"x\"}]}")" 403
 # Cleanup smoke rows so reruns stay deterministic.
 for RID in "$SAID" "$SBID"; do
   curl -s -X DELETE $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$RID\"}" > /dev/null

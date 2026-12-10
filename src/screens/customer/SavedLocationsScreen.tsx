@@ -17,7 +17,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 
-import { supabase } from '../../lib/supabase';
+import { supabase, isApiBackend } from '../../lib/supabase';
 import { useAuthStore } from '../../stores/authStore';
 import { CustomerStackParamList } from '../../navigation/types';
 import { COLORS, FONTS, SPACING, BORDER_RADIUS, SHADOWS } from '../../constants/theme';
@@ -125,8 +125,10 @@ export default function SavedLocationsScreen({ navigation }: Props) {
     setSaving(true);
     setFormError('');
     try {
-      // Enforce single default: clear any existing default first
-      if (isDefault) {
+      // Enforce single default on the legacy backend: clear any existing
+      // default first. The VPS REST layer switches atomically inside the
+      // insert/update itself — a pre-clear would be a second round-trip.
+      if (isDefault && !isApiBackend) {
         await supabase
           .from('saved_locations')
           .update({ is_default: false })
@@ -170,10 +172,16 @@ export default function SavedLocationsScreen({ navigation }: Props) {
   // ── Set default ───────────────────────────────────────────────────────────
   const handleSetDefault = async (id: string) => {
     if (!user) return;
-    const { error: clearError } = await supabase
-      .from('saved_locations')
-      .update({ is_default: false })
-      .eq('customer_id', user.id);
+    // Legacy Supabase has no atomic switch — keep clear-then-set there.
+    // On the VPS backend the id-scoped patch is already atomic, so it is
+    // the only request needed.
+    let clearError = null;
+    if (!isApiBackend) {
+      ({ error: clearError } = await supabase
+        .from('saved_locations')
+        .update({ is_default: false })
+        .eq('customer_id', user.id));
+    }
     const { error: setError } = await supabase
       .from('saved_locations')
       .update({ is_default: true })

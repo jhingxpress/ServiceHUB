@@ -39,6 +39,11 @@ jobs:
         with: { node-version: 22 }
       - name: install API deps (no lockfile in server/, same as Dockerfile)
         run: npm install --prefix server --no-audit --no-fund
+      - name: facade write-guard tests (patchGuard + apiFacade boundary)
+        # Fail-closed filter handling at the facade boundary: supported eq
+        # predicates are preserved, anything else must error BEFORE any
+        # request is sent — no silent owner-wide writes.
+        run: npx -y tsx@4.23.1 --tsconfig scripts/tsconfig.guard.json scripts/patch-guard.test.ts
       - name: fresh database — full migrate + API boot
         run: |
           node server/src/migrate.js

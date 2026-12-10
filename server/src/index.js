@@ -824,8 +824,11 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
       return reply.code(403).send({ error: 'unsupported patch' });
     // Fail closed: any filter column/operator outside the supported set is
     // rejected BEFORE writing — never silently dropped into an unscoped
-    // update. Equality only.
-    const NOTIF_FILTER_COLS = (c) => c === 'type' || /booking_id$/.test(c || '');
+    // update. Equality only. user_id/is_read are the exact eq filters the
+    // app's mark-read calls send (ChatRoomScreen, NotificationCenterScreen,
+    // notificationStore).
+    const NOTIF_FILTER_COLS = (c) => c === 'type' || c === 'user_id'
+      || c === 'is_read' || /booking_id$/.test(c || '');
     if ((filters || []).some(
       (f) => !NOTIF_FILTER_COLS(f.col) || (f.op && f.op !== 'eq')))
       return reply.code(403).send({ error: 'unsupported filter' });
@@ -833,8 +836,10 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
     const params = [req.user.sub];
     if (id) { params.push(id); where += ` AND id=$${params.length}`; }
     for (const f of filters || []) {
-      if (f.col === 'type') { params.push(f.val); where += ` AND type=$${params.length}`; }
-      else {
+      if (f.col === 'type' || f.col === 'user_id' || f.col === 'is_read') {
+        params.push(f.val);
+        where += ` AND "${f.col}"=$${params.length}`;
+      } else {
         params.push(f.val);
         where += ` AND (data->>'booking_id'=$${params.length} OR booking_id::text=$${params.length})`;
       }
@@ -876,6 +881,14 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
     if (id) { params.push(id); where += ` AND id=$${params.length}`; }
     const makesDefault = patch.is_default === true || patch.is_primary === true;
     if (makesDefault) {
+      // A default-setting write must target exactly one row — top-level id
+      // or an id eq filter. Without it the UPDATE would mark every owned
+      // row default at once.
+      const idScoped = !!id
+        || (filters || []).some((f) => f.col === 'id');
+      if (!idScoped)
+        return reply.code(400).send(
+          { error: 'default switch requires a single id-scoped target' });
       // Atomic single-default switch: lock this owner, verify the target
       // exists first (a failed switch preserves the previous default),
       // clear all own defaults, then apply the patch — one transaction.

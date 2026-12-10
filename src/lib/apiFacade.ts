@@ -6,6 +6,7 @@
 // through /v1/rest/:table — row scoping is enforced server-side, while
 // filters/ordering/embeds are applied client-side (staging-size data).
 import { Platform } from 'react-native';
+import { guardWriteFilters } from './patchGuard';
 
 const API_BASE = (process.env.EXPO_PUBLIC_API_BASE || '/api') + '/v1';
 const STORE_KEY = 'servicehub-api-session';
@@ -395,26 +396,26 @@ function buildQuery(table: string) {
       return { data: state.single ? rows[0] || null : rows, error: null };
     }
     if (state.method === 'PATCH') {
-      const id = (state.ops.find((o: any) => o.type === 'eq' && o.args[0] === 'id') || {}).args?.[1];
-      // Carry non-id filters with their operator preserved — the server
-      // validates col+op pairs and fails closed on anything unsupported.
-      const filters = state.ops
-        .filter((o: any) => (o.type === 'eq' || o.type === 'filter') && o.args[0] !== 'id')
-        .map((o: any) => o.type === 'eq'
-          ? { col: o.args[0], op: 'eq', val: o.args[1] }
-          : { col: o.args[0], op: o.args[1], val: o.args[2] });
+      // Fail closed at the facade boundary: every predicate must be one
+      // the server can honor (eq, incl. explicit id equality lifted to
+      // `id`). Reject BEFORE sending — a dropped filter would otherwise
+      // degrade the PATCH into an owner-wide write.
+      const guard = guardWriteFilters(state.ops);
+      if (!guard.ok) return { data: null, error: { message: guard.error } };
       invalidateTable(table);
       const { status, body } = await api(`/rest/${table}`, {
-        method: 'PATCH', body: JSON.stringify({ id, patch: state.body, filters }),
+        method: 'PATCH',
+        body: JSON.stringify({ id: guard.id, patch: state.body, filters: guard.filters }),
       });
       if (status >= 400) return { data: null, error: { message: body.error || 'update failed', status } };
       return { data: state.single ? body.rows[0] || null : body.rows, error: null };
     }
     if (state.method === 'DELETE') {
-      const id = (state.ops.find((o: any) => o.type === 'eq' && o.args[0] === 'id') || {}).args?.[1];
+      const guard = guardWriteFilters(state.ops);
+      if (!guard.ok) return { data: null, error: { message: guard.error } };
       invalidateTable(table);
       const { status, body } = await api(`/rest/${table}`, {
-        method: 'DELETE', body: JSON.stringify({ id }),
+        method: 'DELETE', body: JSON.stringify({ id: guard.id, filters: guard.filters }),
       });
       if (status >= 400) return { data: null, error: { message: body.error || 'delete failed', status } };
       return { data: body, error: null };
