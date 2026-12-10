@@ -986,11 +986,21 @@ def main():
                     'Set Default', 15):
         snap('savedlocs-no-setdefault'); dump_logcat()
         fail('Set Default control not found')
-    time.sleep(3)
-    ui_dump()
-    badge_y, work_y, home_y = node_y('default'), node_y('e2e work'), node_y('e2e home')
-    if badge_y == -1 or work_y == -1 \
-            or abs(badge_y - work_y) > abs(badge_y - home_y if home_y != -1 else 0):
+    # Two sequential PATCHes + refetch — poll instead of a fixed wait.
+    # Exact 'Default' text: 'Set Default' buttons contain the word too.
+    moved = False
+    for _ in range(20):
+        time.sleep(3)
+        ui_dump()
+        badge_y = node_y_pred(lambda t, d, c: t.strip() == 'Default')
+        work_y, home_y = node_y('e2e work'), node_y('e2e home')
+        if badge_y != -1 and work_y != -1 and (
+                home_y == -1 or abs(badge_y - work_y)
+                < abs(badge_y - home_y)):
+            moved = True
+            break
+        grant_dialogs()
+    if not moved:
         snap('savedlocs-default-fail'); dump_logcat()
         fail(f'Default badge did not move to E2E Work '
              f'(badge_y={badge_y} work_y={work_y} home_y={home_y})')
