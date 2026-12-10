@@ -755,7 +755,10 @@ def main():
         if not tap_node(lambda t, d, c: t.strip().lower()
                         == 'saved locations', 'Saved Locations row', 20):
             fail('Saved Locations menu row not found')
-        if not ui_wait(['no saved locations', 'add location'], 60):
+        # Loaded either as the empty state or the list — accept markers for
+        # both ('add location' exists only in the empty state).
+        if not ui_wait(['no saved locations', 'add location', 'e2e ',
+                        'default'], 60):
             snap('savedlocs-timeout'); dump_logcat()
             fail('saved-locations screen did not load')
         note('on Saved Locations screen')
