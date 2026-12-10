@@ -791,6 +791,7 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
       return reply.code(403).send({ error: 'unsupported patch' });
     let where = 'user_id=$1';
     const params = [req.user.sub];
+    if (id) { params.push(id); where += ` AND id=$${params.length}`; }
     for (const f of filters || []) {
       if (f.col === 'type') { params.push(f.val); where += ` AND type=$${params.length}`; }
       else if (/booking_id$/.test(f.col || '')) {
@@ -826,6 +827,9 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
         where += ` AND "${f.col}"=$${params.length}`;
       }
     }
+    // The facade lifts eq('id',…) out of filters into a top-level `id` —
+    // without it an update().eq('id', row) would patch every own row.
+    if (id) { params.push(id); where += ` AND id=$${params.length}`; }
     const { rows } = await pool.query(
       `UPDATE saved_locations SET ${sets} WHERE ${where} RETURNING *`, params);
     return { rows };
