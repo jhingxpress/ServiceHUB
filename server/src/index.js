@@ -884,19 +884,19 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',
                            [req.user.sub]);
-        const { rows: [target] } = await client.query(
-          `SELECT id FROM saved_locations WHERE ${where}`, params);
-        if (!target) {
-          await client.query('ROLLBACK');
-          return reply.code(404).send({ error: 'saved location not found' });
-        }
         await client.query(
           `UPDATE saved_locations SET is_default=false, is_primary=false
              WHERE user_id=$1 AND COALESCE(is_default, is_primary, false)`,
           [req.user.sub]);
+        // The UPDATE's WHERE already enforces ownership — 0 rows means the
+        // target doesn't exist; ROLLBACK restores the cleared default.
         const { rows } = await client.query(
           `UPDATE saved_locations SET ${sets} WHERE ${where} RETURNING *`,
           params);
+        if (!rows.length) {
+          await client.query('ROLLBACK');
+          return reply.code(404).send({ error: 'saved location not found' });
+        }
         await client.query('COMMIT');
         return { rows };
       } catch (e) {
