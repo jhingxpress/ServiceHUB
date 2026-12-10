@@ -170,14 +170,18 @@ export default function SavedLocationsScreen({ navigation }: Props) {
   // ── Set default ───────────────────────────────────────────────────────────
   const handleSetDefault = async (id: string) => {
     if (!user) return;
-    await supabase
+    const { error: clearError } = await supabase
       .from('saved_locations')
       .update({ is_default: false })
       .eq('customer_id', user.id);
-    await supabase
+    const { error: setError } = await supabase
       .from('saved_locations')
       .update({ is_default: true })
       .eq('id', id);
+    if (clearError || setError) {
+      Alert.alert('Could not set default',
+        (setError ?? clearError)?.message ?? 'Please try again.');
+    }
     fetchLocations();
   };
 

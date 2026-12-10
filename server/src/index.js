@@ -762,12 +762,45 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
   }
   const col = INSERT_OWNER_COL[table];
   if (!col) return reply.code(403).send({ error: 'writes not allowed' });
-  // saved_locations: keep app/VPS column pairs in sync on write.
+  // saved_locations: keep app/VPS column pairs in sync on write, and derive
+  // BOTH owner columns (user_id, customer_id) from the session — never trust
+  // client-supplied values.
   if (table === 'saved_locations') {
     if (body.name !== undefined && body.label === undefined) body.label = body.name;
     if (body.label !== undefined && body.name === undefined) body.name = body.label;
     if (body.is_default !== undefined && body.is_primary === undefined) body.is_primary = body.is_default;
     if (body.is_primary !== undefined && body.is_default === undefined) body.is_default = body.is_primary;
+    body.customer_id = req.user.sub;
+    const makesDefault = body.is_default === true || body.is_primary === true;
+    const entries = Object.entries(body).filter(([k]) => k !== 'id' && k !== col);
+    entries.push([col, req.user.sub]);
+    const cols = entries.map(([k]) => `"${k}"`).join(',');
+    const vals = entries.map(([, v]) => v);
+    const ph = entries.map((_, i) => `$${i + 1}`).join(',');
+    if (makesDefault) {
+      // Same atomic contract as the PATCH switch: lock the owner, clear
+      // existing defaults, insert the new default — one transaction.
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',
+                           [req.user.sub]);
+        await client.query(
+          `UPDATE saved_locations SET is_default=false, is_primary=false
+             WHERE user_id=$1 AND COALESCE(is_default, is_primary, false)`,
+          [req.user.sub]);
+        const { rows: [r] } = await client.query(
+          `INSERT INTO saved_locations(${cols}) VALUES(${ph}) RETURNING *`, vals);
+        await client.query('COMMIT');
+        return reply.code(201).send({ rows: [r] });
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw e;
+      } finally { client.release(); }
+    }
+    const { rows: [r] } = await pool.query(
+      `INSERT INTO saved_locations(${cols}) VALUES(${ph}) RETURNING *`, vals);
+    return reply.code(201).send({ rows: [r] });
   }
   const entries = Object.entries(body).filter(([k]) => k !== 'id' && k !== col);
   entries.push([col, req.user.sub]);
@@ -789,12 +822,19 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
     // eq filters — allow is_read flips on the caller's own rows only.
     if (Object.keys(patch || {}).some((k) => k !== 'is_read'))
       return reply.code(403).send({ error: 'unsupported patch' });
+    // Fail closed: any filter column/operator outside the supported set is
+    // rejected BEFORE writing — never silently dropped into an unscoped
+    // update. Equality only.
+    const NOTIF_FILTER_COLS = (c) => c === 'type' || /booking_id$/.test(c || '');
+    if ((filters || []).some(
+      (f) => !NOTIF_FILTER_COLS(f.col) || (f.op && f.op !== 'eq')))
+      return reply.code(403).send({ error: 'unsupported filter' });
     let where = 'user_id=$1';
     const params = [req.user.sub];
     if (id) { params.push(id); where += ` AND id=$${params.length}`; }
     for (const f of filters || []) {
       if (f.col === 'type') { params.push(f.val); where += ` AND type=$${params.length}`; }
-      else if (/booking_id$/.test(f.col || '')) {
+      else {
         params.push(f.val);
         where += ` AND (data->>'booking_id'=$${params.length} OR booking_id::text=$${params.length})`;
       }
@@ -810,6 +850,13 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
                              'is_default', 'label', 'is_primary']);
     if (Object.keys(patch || {}).some((k) => !ALLOWED.has(k)))
       return reply.code(403).send({ error: 'unsupported patch' });
+    // Fail closed: only the equality filters the app sends are honored —
+    // anything else is rejected before writing, never dropped into an
+    // unscoped update of every owned row.
+    const FILTER_COLS = new Set(['id', 'customer_id', 'is_default', 'is_primary']);
+    if ((filters || []).some(
+      (f) => !FILTER_COLS.has(f.col) || (f.op && f.op !== 'eq')))
+      return reply.code(403).send({ error: 'unsupported filter' });
     // Keep the app/VPS column pairs in sync whichever name the caller uses.
     patch = { ...patch };
     if ('is_default' in patch) patch.is_primary = patch.is_default;
@@ -822,14 +869,41 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
     const params = [req.user.sub, ...Object.values(patch)];
     let where = 'user_id=$1';
     for (const f of filters || []) {
-      if (['id', 'customer_id', 'is_default'].includes(f.col)) {
-        params.push(f.val);
-        where += ` AND "${f.col}"=$${params.length}`;
-      }
+      params.push(f.val);
+      where += ` AND "${f.col}"=$${params.length}`;
     }
-    // The facade lifts eq('id',…) out of filters into a top-level `id` —
-    // without it an update().eq('id', row) would patch every own row.
+    // The facade lifts eq('id',…) out of filters into a top-level `id`.
     if (id) { params.push(id); where += ` AND id=$${params.length}`; }
+    const makesDefault = patch.is_default === true || patch.is_primary === true;
+    if (makesDefault) {
+      // Atomic single-default switch: lock this owner, verify the target
+      // exists first (a failed switch preserves the previous default),
+      // clear all own defaults, then apply the patch — one transaction.
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',
+                           [req.user.sub]);
+        const { rows: [target] } = await client.query(
+          `SELECT id FROM saved_locations WHERE ${where}`, params);
+        if (!target) {
+          await client.query('ROLLBACK');
+          return reply.code(404).send({ error: 'saved location not found' });
+        }
+        await client.query(
+          `UPDATE saved_locations SET is_default=false, is_primary=false
+             WHERE user_id=$1 AND COALESCE(is_default, is_primary, false)`,
+          [req.user.sub]);
+        const { rows } = await client.query(
+          `UPDATE saved_locations SET ${sets} WHERE ${where} RETURNING *`,
+          params);
+        await client.query('COMMIT');
+        return { rows };
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw e;
+      } finally { client.release(); }
+    }
     const { rows } = await pool.query(
       `UPDATE saved_locations SET ${sets} WHERE ${where} RETURNING *`, params);
     return { rows };

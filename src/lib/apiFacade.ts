@@ -396,11 +396,13 @@ function buildQuery(table: string) {
     }
     if (state.method === 'PATCH') {
       const id = (state.ops.find((o: any) => o.type === 'eq' && o.args[0] === 'id') || {}).args?.[1];
-      // Carry non-id equality filters (eq + .filter('a->>b','eq',v)) so scoped
-      // updates like notifications update().eq('type',...).filter(...) work.
+      // Carry non-id filters with their operator preserved — the server
+      // validates col+op pairs and fails closed on anything unsupported.
       const filters = state.ops
         .filter((o: any) => (o.type === 'eq' || o.type === 'filter') && o.args[0] !== 'id')
-        .map((o: any) => ({ col: o.args[0], val: o.args[o.args.length - 1] }));
+        .map((o: any) => o.type === 'eq'
+          ? { col: o.args[0], op: 'eq', val: o.args[1] }
+          : { col: o.args[0], op: o.args[1], val: o.args[2] });
       invalidateTable(table);
       const { status, body } = await api(`/rest/${table}`, {
         method: 'PATCH', body: JSON.stringify({ id, patch: state.body, filters }),

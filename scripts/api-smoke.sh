@@ -236,5 +236,45 @@ NB2ID=$(echo "$NB2" | J "['booking']['id']")
 ck "pending booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$NB2ID/messages -H "Authorization: Bearer $AT1")" 403
 ck "rejected booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$BID2/messages -H "Authorization: Bearer $AT1")" 403
 
+P "saved_locations write-path"
+ME1=$(curl -s $B/v1/me -H "Authorization: Bearer $AT1" | J "['user']['id']")
+BOGUS="00000000-0000-0000-0000-0000000000aa"
+# Session-derived owner columns: a bogus client-supplied customer_id AND
+# user_id must be replaced, never trusted.
+SA=$(curl -s -X POST $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"customer_id\":\"$BOGUS\",\"user_id\":\"$BOGUS\",\"name\":\"Smoke A\",\"address\":\"1 A St\",\"latitude\":14.5,\"longitude\":120.9,\"is_default\":true}")
+SAID=$(echo "$SA" | J "['rows'][0]['id']")
+ck "saved loc A created" "$([ -n "$SAID" ] && [ "$SAID" != None ] && echo yes)" yes
+ck "customer_id derived from session" "$(echo "$SA" | J "['rows'][0]['customer_id']")" "$ME1"
+ck "user_id derived from session" "$(echo "$SA" | J "['rows'][0]['user_id']")" "$ME1"
+ck "is_primary mirrors is_default" "$(echo "$SA" | J "['rows'][0]['is_primary']")" True
+SB=$(curl -s -X POST $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d '{"name":"Smoke B","address":"1 B St","latitude":14.6,"longitude":121.0,"is_default":false}')
+SBID=$(echo "$SB" | J "['rows'][0]['id']")
+ck "saved loc B created" "$([ -n "$SBID" ] && [ "$SBID" != None ] && echo yes)" yes
+SLOCLIST() { curl -s $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1"; }
+# ID-scoped update touches exactly one row (facade eq('id') -> body.id).
+curl -s -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SAID\",\"patch\":{\"address\":\"9 A St\"}}" > /dev/null
+ck "id-scoped patch updated A" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(r['address'] for r in d['rows'] if r['id']=='$SAID'))")" "9 A St"
+ck "id-scoped patch left B alone" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(r['address'] for r in d['rows'] if r['id']=='$SBID'))")" "1 B St"
+# Atomic switch: PATCH is_default=true on B -> exactly one default, and it
+# is B (A's badge cleared inside the same transaction).
+curl -s -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SBID\",\"patch\":{\"is_default\":true}}" > /dev/null
+ck "exactly one default after switch" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for r in d['rows'] if r.get('is_default')))")" 1
+ck "default is B after switch" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(r['id']=='$SBID' for r in d['rows'] if r.get('is_default')))")" True
+# Failed switch preserves the previous default: target 404 -> no change.
+ck "switch to missing id -> 404" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$BOGUS\",\"patch\":{\"is_default\":true}}")" 404
+ck "B still default after failed switch" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(r['id']=='$SBID' for r in d['rows'] if r.get('is_default')))")" True
+# Fail-closed filters: unsupported column or operator rejects BEFORE
+# writing — every owned row must be unchanged.
+ck "unsupported filter col -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SAID\",\"patch\":{\"address\":\"REJECTED\"},\"filters\":[{\"col\":\"notes\",\"op\":\"eq\",\"val\":\"x\"}]}")" 403
+ck "unsupported operator -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SAID\",\"patch\":{\"address\":\"REJECTED\"},\"filters\":[{\"col\":\"id\",\"op\":\"neq\",\"val\":\"$SAID\"}]}")" 403
+ck "row A unchanged after rejected filters" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(r['address'] for r in d['rows'] if r['id']=='$SAID'))")" "9 A St"
+# App-shaped calls keep working: eq filters on customer_id / is_default.
+curl -s -X PATCH $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_default\":false},\"filters\":[{\"col\":\"customer_id\",\"op\":\"eq\",\"val\":\"$ME1\"},{\"col\":\"is_default\",\"op\":\"eq\",\"val\":true}]}" > /dev/null
+ck "app-style filtered patch leaves no default" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for r in d['rows'] if r.get('is_default')))")" 0
+# Cleanup smoke rows so reruns stay deterministic.
+for RID in "$SAID" "$SBID"; do
+  curl -s -X DELETE $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$RID\"}" > /dev/null
+done
+
 echo "=== RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
