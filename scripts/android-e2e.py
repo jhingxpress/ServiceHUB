@@ -441,7 +441,10 @@ def tap_bottom_text(text, label, timeout_s=15):
             note(f'tapped bottom "{label}" at {hit[0]},{hit[1]}')
             return True
         grant_dialogs()
-        time.sleep(2)
+        # the target may be below the modal fold — nudge the scroll view
+        sh('adb', 'shell', 'input', 'swipe', '540', '1700', '540', '1250',
+           '300', check=False)
+        time.sleep(1.5)
     return False
 
 
@@ -782,7 +785,9 @@ def main():
             if not fill_labelled(lab, val, lab):
                 snap(f'savedlocs-{lab}'); dump_logcat()
                 fail(f'could not fill {lab} in location modal')
-        dismiss_keyboard(); time.sleep(0.5)
+        # ESC only — BACK (keyevent 4) hits Modal.onRequestClose and kills it.
+        sh('adb', 'shell', 'input', 'keyevent', '111', check=False)
+        time.sleep(0.5)
 
     def back_to_dashboard():
         """force-stop + relaunch; lands on dashboard when the AsyncStorage
@@ -895,7 +900,17 @@ def main():
         fail('add-location modal did not open')
     fill_loc_modal('E2E Home', '1 E2E St, Manila')
     # 'Set as Default' ON — exercises the single-default contract too.
-    if not tap_node(lambda t, d, c: 'Switch' in c, 'Set as Default switch'):
+    sw_ok = False
+    for _ in range(6):
+        ui_dump()
+        if find_node(lambda t, d, c: 'Switch' in c):
+            sw_ok = True
+            break
+        sh('adb', 'shell', 'input', 'swipe', '540', '1700', '540', '1250',
+           '300', check=False)
+        time.sleep(1.5)
+    if not sw_ok or not tap_node(lambda t, d, c: 'Switch' in c,
+                                 'Set as Default switch'):
         snap('savedlocs-no-switch'); dump_logcat()
         fail('default switch not found in add modal')
     if not tap_bottom_text('add location', 'Add Location (save)'):
@@ -921,7 +936,9 @@ def main():
     if not fill_labelled('address', '2 E2E Ave, Manila', 'edit-address'):
         snap('savedlocs-edit-fill'); dump_logcat()
         fail('could not edit the address field')
-    dismiss_keyboard(); time.sleep(0.5)
+    # ESC only — BACK dismisses the Modal via onRequestClose.
+    sh('adb', 'shell', 'input', 'keyevent', '111', check=False)
+    time.sleep(0.5)
     if not tap_bottom_text('save changes', 'Save Changes'):
         snap('savedlocs-edit-save'); dump_logcat()
         fail('Save Changes button not found')
