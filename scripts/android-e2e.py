@@ -785,9 +785,8 @@ def main():
             if not fill_labelled(lab, val, lab):
                 snap(f'savedlocs-{lab}'); dump_logcat()
                 fail(f'could not fill {lab} in location modal')
-        # ESC only — BACK (keyevent 4) hits Modal.onRequestClose and kills it.
-        sh('adb', 'shell', 'input', 'keyevent', '111', check=False)
-        time.sleep(0.5)
+        # No key events here — both BACK and ESC hit Modal.onRequestClose
+        # and silently close the sheet. Scrolling reveals the controls.
 
     def back_to_dashboard():
         """force-stop + relaunch; lands on dashboard when the AsyncStorage
@@ -936,9 +935,7 @@ def main():
     if not fill_labelled('address', '2 E2E Ave, Manila', 'edit-address'):
         snap('savedlocs-edit-fill'); dump_logcat()
         fail('could not edit the address field')
-    # ESC only — BACK dismisses the Modal via onRequestClose.
-    sh('adb', 'shell', 'input', 'keyevent', '111', check=False)
-    time.sleep(0.5)
+    # No key events — BACK/ESC hit Modal.onRequestClose and close the sheet.
     if not tap_bottom_text('save changes', 'Save Changes'):
         snap('savedlocs-edit-save'); dump_logcat()
         fail('Save Changes button not found')
