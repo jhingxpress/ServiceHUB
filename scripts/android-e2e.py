@@ -322,6 +322,25 @@ def api_session():
         return None, None
 
 
+def saved_locs_api_state(tok):
+    """Diagnostic: read saved_locations via REST for failure payloads."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    if not tok:
+        return 'db=n/a'
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/rest/saved_locations',
+            headers={'Authorization': f'Bearer {tok}'})
+        rows = json.loads(urllib.request.urlopen(req, timeout=30).read()) \
+            .get('rows', [])
+        return 'db=' + json.dumps([
+            {'name': r.get('name') or r.get('label'),
+             'def': r.get('is_default'), 'pri': r.get('is_primary'),
+             'cust': bool(r.get('customer_id'))} for r in rows])
+    except Exception as e:
+        return f'db_err={str(e)[:80]}'
+
+
 def reset_saved_locations(tok):
     """Delete every saved_locations row so the UI flow starts from the
     empty state. Setup only — create/edit/default/delete are driven
@@ -992,7 +1011,7 @@ def main():
     # Two sequential PATCHes + refetch — poll instead of a fixed wait.
     # Exact 'Default' text: 'Set Default' buttons contain the word too.
     moved = False
-    for _ in range(20):
+    for i in range(20):
         time.sleep(3)
         ui_dump()
         badge_y = node_y_pred(lambda t, d, c: t.strip() == 'Default')
@@ -1003,10 +1022,15 @@ def main():
             moved = True
             break
         grant_dialogs()
+        if i == 6:
+            # The first tap may have missed — retry once mid-poll.
+            tap_node(lambda t, d, c: t.strip().lower() == 'set default',
+                     'Set Default (retry)', 8)
     if not moved:
         snap('savedlocs-default-fail'); dump_logcat()
         fail(f'Default badge did not move to E2E Work '
-             f'(badge_y={badge_y} work_y={work_y} home_y={home_y})')
+             f'(badge_y={badge_y} work_y={work_y} home_y={home_y}) '
+             f'{saved_locs_api_state(_tok)}')
     snap('09-default')
     note('SAVED_LOCS_DEFAULT ok (badge moved to E2E Work)')
 
