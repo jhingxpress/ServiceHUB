@@ -4,9 +4,10 @@ Android emulator via adb + uiautomator. Each stage emits a GitHub ::notice
 annotation and captures artifacts (logcat, screencaps, UI dumps) under
 artifacts/ so failures are diagnosable without re-running.
 
-Stages: LAUNCH -> SIGNIN -> DASHBOARD -> BOOKING_OPEN -> BOOKING_FORM ->
-BOOKING_CONFIRM. A stage marked FAIL stops the run (exit 1); evidence is
-uploaded either way.
+Stages: LAUNCH -> SIGNIN -> DASHBOARD -> SAVED_LOCS_CREATE -> SAVED_LOCS_EDIT
+-> SAVED_LOCS_DEFAULT -> SAVED_LOCS_RESTART -> BOOKING_OPEN -> BOOKING_FORM
+-> BOOKING_CONFIRM -> SAVED_LOCS_DELETE -> PICKER_VERIFY.
+A stage marked FAIL stops the run (exit 1); evidence is uploaded either way.
 """
 import json
 import os
@@ -304,40 +305,185 @@ def dump_logcat():
         pass
 
 
-def seed_saved_location():
-    """Insert a saved_locations row for the test customer via the API so the
-    booking form's saved-location chip can set coords without a GPS fix —
-    emulator fused location is unreliable on hosted runners."""
+def api_session():
+    """API login for setup-only calls. Returns (token, user_id)."""
     base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
     if not base or not EMAIL or not PASSWORD:
-        return False
+        return None, None
     try:
         req = urllib.request.Request(
             f'{base}/v1/auth/login',
             data=json.dumps({'email': EMAIL, 'password': PASSWORD}).encode(),
             headers={'Content-Type': 'application/json'})
         body = json.loads(urllib.request.urlopen(req, timeout=30).read())
-        tok, uid = body['access_token'], body['user']['id']
+        return body['access_token'], body['user']['id']
+    except Exception as e:
+        note(f'api login failed: {str(e)[:120]}')
+        return None, None
+
+
+def reset_saved_locations(tok):
+    """Delete every saved_locations row so the UI flow starts from the
+    empty state. Setup only — create/edit/default/delete are driven
+    through the app UI below."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    if not tok:
+        return
+    try:
         req = urllib.request.Request(
             f'{base}/v1/rest/saved_locations',
-            data=json.dumps({
-                'customer_id': uid, 'name': 'E2E Home',
-                'address': '1 E2E St, Manila', 'latitude': 14.5995,
-                'longitude': 120.9842, 'is_default': True}).encode(),
-            headers={'Content-Type': 'application/json',
-                     'Authorization': f'Bearer {tok}'})
-        code = urllib.request.urlopen(req, timeout=30).getcode()
-        note(f'seeded saved location (HTTP {code})')
-        return code < 400
+            headers={'Authorization': f'Bearer {tok}'})
+        rows = json.loads(urllib.request.urlopen(req, timeout=30).read()) \
+            .get('rows', [])
+        n = 0
+        for r in rows:
+            req = urllib.request.Request(
+                f'{base}/v1/rest/saved_locations',
+                data=json.dumps({'id': r['id']}).encode(),
+                headers={'Content-Type': 'application/json',
+                         'Authorization': f'Bearer {tok}'},
+                method='DELETE')
+            urllib.request.urlopen(req, timeout=30)
+            n += 1
+        note(f'reset saved_locations: deleted {n} row(s)')
     except Exception as e:
-        note(f'saved-location seed failed: {str(e)[:120]}')
-        return False
+        note(f'saved-location reset failed: {str(e)[:120]}')
+
+
+def find_all_nodes(pred):
+    out = []
+    try:
+        root = ET.fromstring(UI_XML)
+    except ET.ParseError:
+        return out
+    for el in root.iter('node'):
+        text = (el.get('text') or '').strip()
+        desc = (el.get('content-desc') or '').strip()
+        cls = el.get('class') or ''
+        bounds = el.get('bounds') or ''
+        if pred(text, desc, cls):
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', bounds)
+            if m:
+                x1, y1, x2, y2 = map(int, m.groups())
+                out.append(((x1 + x2) // 2, (y1 + y2) // 2, text or desc))
+    return out
+
+
+def sorted_edits():
+    """All EditTexts sorted top-to-bottom — modal forms mount above their
+    screen, so the modal's fields are the lowest EditTexts in the dump."""
+    try:
+        root = ET.fromstring(UI_XML)
+    except ET.ParseError:
+        return []
+    els = [el for el in root.iter('node')
+           if 'EditText' in (el.get('class') or '')]
+
+    def y1_of(el):
+        m = re.match(r'\[(\d+),(\d+)\]', el.get('bounds') or '')
+        return int(m.group(2)) if m else 0
+    return sorted(els, key=y1_of)
+
+
+def fill_field_at(get_els, idx, value, label):
+    """Tap sorted-field idx, clear, type, verify — same retry discipline as
+    the sign-in fill (dialogs cleared per attempt, verify dump after)."""
+    for attempt in range(3):
+        grant_dialogs()
+        ui_dump()
+        els = get_els()
+        if len(els) <= idx:
+            note(f'{label} attempt {attempt + 1}: {len(els)} fields '
+                 f'(texts={visible_texts(8)})')
+            # modal content can be below the fold — nudge the scroll view
+            sh('adb', 'shell', 'input', 'swipe', '540', '1700', '540',
+               '1250', '300', check=False)
+            time.sleep(1.5)
+            continue
+        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                     els[idx].get('bounds') or '')
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
+        time.sleep(0.8)
+        sh('adb', 'shell', 'input', 'keyevent', '123', check=False)  # MOVE_END
+        sh('adb', 'shell', 'input', 'keyevent', *(['67'] * 60), check=False)
+        half = len(value) // 2
+        type_text(value[:half])
+        time.sleep(0.4)
+        type_text(value[half:])
+        time.sleep(0.6)
+        grant_dialogs()
+        ui_dump()
+        els = get_els()
+        if len(els) <= idx:
+            continue
+        got = els[idx].get('text') or ''
+        ok = got == value
+        note(f'{label} attempt {attempt + 1}: {got!r} ok={ok}')
+        if ok:
+            return True
+    return False
+
+
+def tap_bottom_text(text, label, timeout_s=15):
+    """Tap the lowest on-screen node with this text — picks the save button
+    over the modal title when they share a label."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        ui_dump()
+        nodes = find_all_nodes(lambda t, d, c: t.strip().lower() == text)
+        if nodes:
+            x, y, _ = max(nodes, key=lambda n: n[1])
+            hit = click_target(x, y)
+            tap_xy(hit[0], hit[1])
+            note(f'tapped bottom "{label}" at {hit[0]},{hit[1]}')
+            return True
+        grant_dialogs()
+        time.sleep(2)
+    return False
+
+
+def node_y(txt):
+    nodes = find_all_nodes(lambda t, d, c: txt in t.lower())
+    return nodes[0][1] if nodes else -1
+
+
+def node_y_pred(pred):
+    nodes = find_all_nodes(pred)
+    return nodes[0][1] if nodes else -1
+
+
+def el_y1(el):
+    m = re.match(r'\[(\d+),(\d+)\]', el.get('bounds') or '')
+    return int(m.group(2)) if m else 0
+
+
+def fill_labelled(label_prefix, value, lab):
+    """Fill the EditText directly below the label starting with
+    `label_prefix` — survives modal scroll (indices shift)."""
+    def get():
+        ly = node_y_pred(lambda t, d, c: t.strip().lower()
+                         .startswith(label_prefix))
+        if ly == -1:
+            return []
+        return [el for el in sorted_edits() if el_y1(el) > ly][:1]
+    return fill_field_at(get, 0, value, lab)
+
+
+def relaunch_app():
+    sh('adb', 'shell', 'am', 'force-stop', PKG, check=False)
+    time.sleep(3)
+    sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity',
+       check=False)
 
 
 def main():
     global STAGE
     note('e2e start')
-    HAVE_SAVED_LOC = seed_saved_location()
+    _tok, _uid = api_session()
+    reset_saved_locations(_tok)  # UI flow starts from the empty state
     sh('adb', 'wait-for-device', timeout=180)
     sh('adb', 'shell', 'settings', 'get', 'global', 'animator_duration_scale', check=False)
     # deterministic taps: kill animations
@@ -448,11 +594,6 @@ def main():
     grant_dialogs()
     note('LAUNCH ok')
 
-    STAGE = 'SIGNIN'
-    if not ui_wait_pred(lambda t, d, c: 'EditText' in c, 60):
-        snap('signin-no-fields'); dump_logcat()
-        fail('no EditText fields on login screen')
-
     def edits_now():
         try:
             root = ET.fromstring(UI_XML)
@@ -520,169 +661,354 @@ def main():
                 return True
         return False
 
-    if not fill_field(0, EMAIL, 'email'):
-        snap('signin-email'); dump_logcat()
-        fail('could not fill the email field')
-    # Close the IME before locating the password field (adjustResize moves it)
-    dismiss_keyboard(); time.sleep(0.8)
-    if not fill_field(1, PASSWORD, 'password', masked=True):
-        snap('signin-pw'); dump_logcat()
-        fail('could not fill the password field')
-    dismiss_keyboard(); time.sleep(0.5)
-    snap('02-creds')
-    if not tap_node(lambda t, d, c: t.strip().lower() in ('sign in', 'log in', 'login'), 'Sign in button', 15):
-        snap('signin-no-btn'); dump_logcat()
-        fail('could not find the Sign in button')
-    note('SIGNIN submitted')
+    def do_signin():
+        if not ui_wait_pred(lambda t, d, c: 'EditText' in c, 60):
+            snap('signin-no-fields'); dump_logcat()
+            fail('no EditText fields on login screen')
+        if not fill_field(0, EMAIL, 'email'):
+            snap('signin-email'); dump_logcat()
+            fail('could not fill the email field')
+        # Close the IME before locating the password field (adjustResize
+        # moves it)
+        dismiss_keyboard(); time.sleep(0.8)
+        if not fill_field(1, PASSWORD, 'password', masked=True):
+            snap('signin-pw'); dump_logcat()
+            fail('could not fill the password field')
+        dismiss_keyboard(); time.sleep(0.5)
+        snap('02-creds')
+        if not tap_node(lambda t, d, c: t.strip().lower() in
+                        ('sign in', 'log in', 'login'), 'Sign in button', 15):
+            snap('signin-no-btn'); dump_logcat()
+            fail('could not find the Sign in button')
+        note('SIGNIN submitted')
 
-    STAGE = 'DASHBOARD'
-    # If sign-in didn't fire (tap swallowed) or failed silently, the login
-    # screen persists — retry the Login tap once after ~45s, then keep waiting.
-    deadline = time.time() + 300
-    retried = False
-    matched = False
-    texts = []
-    while time.time() < deadline:
-        ui_dump()
-        low = UI_XML.lower()
-        if any(s in low for s in ['search services', 'categories',
-                                  'dashboard', 'good morning', 'good afternoon',
-                                  'good evening', 'bookings', 'services near',
-                                  'featured providers']):
-            matched = True
-            break
-        if (not retried and time.time() > deadline - 240
-                and 'login' in low and 'welcome back' in low):
-            retried = True
-            note('still on login screen at +45s — retrying Login tap')
-            tap_node(lambda t, d, c: t.strip().lower() == 'login',
-                     'Login retry', quiet=False)
-        grant_dialogs()
-        texts = visible_texts()
-        time.sleep(4)
-    if not matched:
-        snap('dashboard-timeout'); dump_logcat()
-        fail(f'dashboard did not appear within 300s of sign-in; screen={texts}')
-    snap('03-dashboard')
-    grant_dialogs()
-    note('DASHBOARD ok')
-
-    STAGE = 'BOOKING_OPEN'
-    # Home -> "Top Providers" section -> See all -> ProviderList -> first
-    # provider card -> ProviderStorefront -> "Book Service". Scroll until the
-    # section is on screen.
     def scroll_down(times=1):
         for _ in range(times):
-            sh('adb', 'shell', 'input', 'swipe', '540', '1600', '540', '700', '350', check=False)
+            sh('adb', 'shell', 'input', 'swipe', '540', '1600', '540', '700',
+               '350', check=False)
             time.sleep(1.2)
 
-    reached = False
-    for _ in range(10):  # scroll-and-seek loop
-        ui_dump()
-        low = UI_XML.lower()
-        if 'book service' in low or '>book<' in low:
-            reached = True
-            break
-        # tap a provider card if its texts look present (rating + ₱ rate)
-        if 'top providers' in low or 'see all' in low:
-            # prefer the last "See all" (Top Providers section)
-            try:
-                root = ET.fromstring(UI_XML)
-                targets = [el for el in root.iter('node')
-                           if (el.get('text') or '').strip().lower() == 'see all']
-                if targets:
-                    m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
-                                 targets[-1].get('bounds') or '')
-                    if m:
-                        x1, y1, x2, y2 = map(int, m.groups())
-                        tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
-                        note('tapped last "See all" (Top Providers)')
-                        time.sleep(4)
-                        grant_dialogs()
-                        ui_dump()
-                        # ProviderList: first clickable card below the header
-                        root = ET.fromstring(UI_XML)
-                        for el in root.iter('node'):
-                            if el.get('clickable') != 'true':
-                                continue
-                            m2 = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
-                                          el.get('bounds') or '')
-                            if not m2:
-                                continue
-                            x1, y1, x2, y2 = map(int, m2.groups())
-                            if y1 > 350 and (y2 - y1) > 80:
-                                tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
-                                note(f'tapped first list card at y={y1}')
-                                time.sleep(5)
-                                break
-                        reached = True
-                        break
-            except ET.ParseError:
-                pass
-        scroll_down(1)
-    time.sleep(4)
-    snap('04-storefront')
-    ui_dump()
-    note(f'storefront texts: {visible_texts(16)}')
-    # Tap Book and VERIFY navigation — ServiceDetail.handleBook silently
-    # returns while provider data is still loading (provider == null), so a
-    # tap that lands too early is a no-op. Retry until the form appears.
-    nav_ok = False
-    for attempt in range(5):
-        if not tap_node(lambda t, d, c: t.strip().lower() in
-                        ('book service', 'book now', 'book'), 'Book', 20):
-            snap('booking-no-book-btn'); dump_logcat()
-            fail('could not reach a Book button')
-        # Wait for the booking form's own markers
-        for _ in range(6):
+    def wait_dashboard():
+        # If sign-in didn't fire (tap swallowed) or failed silently, the
+        # login screen persists — retry the Login tap once after ~45s, then
+        # keep waiting.
+        deadline = time.time() + 300
+        retried = False
+        matched = False
+        texts = []
+        while time.time() < deadline:
             ui_dump()
             low = UI_XML.lower()
-            if 'where should the service' in low or \
-                    ('book service' in low and 'date' in low) or \
-                    'gps' in low or 'location' in low:
-                nav_ok = True
+            if any(s in low for s in ['search services', 'categories',
+                                      'dashboard', 'good morning',
+                                      'good afternoon', 'good evening',
+                                      'bookings', 'services near',
+                                      'featured providers']):
+                matched = True
                 break
-            time.sleep(1.5)
-        if nav_ok:
-            break
-        note(f'Book tap attempt {attempt + 1}: still on detail '
-             f'(texts={visible_texts(8)}) — retrying')
+            if (not retried and time.time() > deadline - 240
+                    and 'login' in low and 'welcome back' in low):
+                retried = True
+                note('still on login screen at +45s — retrying Login tap')
+                tap_node(lambda t, d, c: t.strip().lower() == 'login',
+                         'Login retry', quiet=False)
+            grant_dialogs()
+            texts = visible_texts()
+            time.sleep(4)
+        if not matched:
+            snap('dashboard-timeout'); dump_logcat()
+            fail(f'dashboard did not appear within 300s of sign-in; '
+                 f'screen={texts}')
+        snap('03-dashboard')
+        grant_dialogs()
+        note('DASHBOARD ok')
+
+    def go_saved_locations():
+        """Dashboard -> Profile tab -> Saved Locations row -> list screen."""
+        if not tap_node(lambda t, d, c: t.strip().lower() == 'profile',
+                        'Profile tab', 15):
+            fail('Profile tab not found')
+        if not tap_node(lambda t, d, c: t.strip().lower()
+                        == 'saved locations', 'Saved Locations row', 20):
+            fail('Saved Locations menu row not found')
+        if not ui_wait(['no saved locations', 'add location'], 60):
+            snap('savedlocs-timeout'); dump_logcat()
+            fail('saved-locations screen did not load')
+        note('on Saved Locations screen')
+
+    def open_add_modal():
+        """Open the add/edit modal — empty-state 'Add Location' button when
+        the list is empty, else the icon-only FAB (clickable node nearest
+        the bottom-right corner)."""
+        if tap_node(lambda t, d, c: t.strip().lower() == 'add location',
+                    'Add Location', 5):
+            return
+        ui_dump()
+        try:
+            root = ET.fromstring(UI_XML)
+            maxx = maxy = 0
+            for el in root.iter('node'):
+                m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                             el.get('bounds') or '')
+                if m:
+                    x1, y1, x2, y2 = map(int, m.groups())
+                    maxx, maxy = max(maxx, x2), max(maxy, y2)
+            best = None
+            for el in root.iter('node'):
+                if el.get('clickable') != 'true':
+                    continue
+                m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                             el.get('bounds') or '')
+                if not m:
+                    continue
+                x1, y1, x2, y2 = map(int, m.groups())
+                if x1 > 0.7 * maxx and y1 > 0.7 * maxy:
+                    score = x1 + y1
+                    if best is None or score > best[0]:
+                        best = (score, (x1 + x2) // 2, (y1 + y2) // 2)
+        except ET.ParseError:
+            best = None
+        if not best:
+            snap('savedlocs-no-fab'); dump_logcat()
+            fail('Add Location control not found (no empty-state, no FAB)')
+        tap_xy(best[1], best[2])
+        note('tapped FAB (add location)')
+
+    def fill_loc_modal(name_v, addr_v):
+        """Fill the add/edit modal — fields located below their labels so
+        modal scrolling can't shift the targets."""
+        for lab, val in [('name', name_v), ('address', addr_v),
+                         ('latitude', '14.5995'), ('longitude', '120.9842')]:
+            if not fill_labelled(lab, val, lab):
+                snap(f'savedlocs-{lab}'); dump_logcat()
+                fail(f'could not fill {lab} in location modal')
+        dismiss_keyboard(); time.sleep(0.5)
+
+    def back_to_dashboard():
+        """force-stop + relaunch; lands on dashboard when the AsyncStorage
+        session survives, else re-signs in."""
+        relaunch_app()
+        matched, _ = wait_with_reports(
+            ['search services', 'categories', 'welcome back'], 240)
+        ui_dump()
+        if 'welcome back' in UI_XML.lower():
+            note('session did not survive restart — re-signing in')
+            do_signin()
+            wait_dashboard()
+        elif not matched:
+            snap('relaunch-timeout'); dump_logcat()
+            fail('app did not return to dashboard/login after relaunch')
+
+    def open_booking_form():
+        # Home -> "Top Providers" -> See all -> ProviderList -> first card
+        # -> ProviderStorefront -> "Book Service" -> form markers.
+        reached = False
+        for _ in range(10):  # scroll-and-seek loop
+            ui_dump()
+            low = UI_XML.lower()
+            if 'book service' in low or '>book<' in low:
+                reached = True
+                break
+            # tap a provider card if its texts look present
+            if 'top providers' in low or 'see all' in low:
+                # prefer the last "See all" (Top Providers section)
+                try:
+                    root = ET.fromstring(UI_XML)
+                    targets = [el for el in root.iter('node')
+                               if (el.get('text') or '').strip().lower()
+                               == 'see all']
+                    if targets:
+                        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                                     targets[-1].get('bounds') or '')
+                        if m:
+                            x1, y1, x2, y2 = map(int, m.groups())
+                            tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
+                            note('tapped last "See all" (Top Providers)')
+                            time.sleep(4)
+                            grant_dialogs()
+                            ui_dump()
+                            # ProviderList: first clickable card below header
+                            root = ET.fromstring(UI_XML)
+                            for el in root.iter('node'):
+                                if el.get('clickable') != 'true':
+                                    continue
+                                m2 = re.match(
+                                    r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                                    el.get('bounds') or '')
+                                if not m2:
+                                    continue
+                                x1, y1, x2, y2 = map(int, m2.groups())
+                                if y1 > 350 and (y2 - y1) > 80:
+                                    tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
+                                    note(f'tapped first list card at y={y1}')
+                                    time.sleep(5)
+                                    break
+                            reached = True
+                            break
+                except ET.ParseError:
+                    pass
+            scroll_down(1)
         time.sleep(4)
-    if not nav_ok:
-        snap('booking-no-nav'); dump_logcat()
-        fail('Book button tapped but booking form never opened')
-    note('BOOKING_OPEN ok')
+        snap('04-storefront')
+        ui_dump()
+        note(f'storefront texts: {visible_texts(16)}')
+        # Tap Book and VERIFY navigation — ServiceDetail.handleBook silently
+        # returns while provider data is still loading, so a tap that lands
+        # too early is a no-op. Retry until the form appears.
+        nav_ok = False
+        for attempt in range(5):
+            if not tap_node(lambda t, d, c: t.strip().lower() in
+                            ('book service', 'book now', 'book'), 'Book', 20):
+                snap('booking-no-book-btn'); dump_logcat()
+                fail('could not reach a Book button')
+            for _ in range(6):
+                ui_dump()
+                low = UI_XML.lower()
+                if 'where should the service' in low or \
+                        ('book service' in low and 'date' in low) or \
+                        'gps' in low or 'location' in low:
+                    nav_ok = True
+                    break
+                time.sleep(1.5)
+            if nav_ok:
+                break
+            note(f'Book tap attempt {attempt + 1}: still on detail '
+                 f'(texts={visible_texts(8)}) — retrying')
+            time.sleep(4)
+        if not nav_ok:
+            snap('booking-no-nav'); dump_logcat()
+            fail('Book button tapped but booking form never opened')
+        note('BOOKING_OPEN ok')
+
+    STAGE = 'SIGNIN'
+    do_signin()
+
+    STAGE = 'DASHBOARD'
+    wait_dashboard()
+
+    # ── Saved locations through the original UI ──────────────────────────
+    STAGE = 'SAVED_LOCS_CREATE'
+    go_saved_locations()
+    open_add_modal()
+    if not ui_wait_pred(lambda t, d, c: 'latitude' in t.lower(), 30):
+        snap('savedlocs-no-modal'); dump_logcat()
+        fail('add-location modal did not open')
+    fill_loc_modal('E2E Home', '1 E2E St, Manila')
+    # 'Set as Default' ON — exercises the single-default contract too.
+    if not tap_node(lambda t, d, c: 'Switch' in c, 'Set as Default switch'):
+        snap('savedlocs-no-switch'); dump_logcat()
+        fail('default switch not found in add modal')
+    if not tap_bottom_text('add location', 'Add Location (save)'):
+        snap('savedlocs-no-save'); dump_logcat()
+        fail('add modal save button not found')
+    if not ui_wait(['e2e home'], 60):
+        snap('savedlocs-create-fail'); dump_logcat()
+        fail('created location did not appear on the list')
+    ui_dump()
+    if not find_node(lambda t, d, c: t.strip().lower() == 'default'):
+        snap('savedlocs-no-badge'); dump_logcat()
+        fail('created location missing the Default badge')
+    snap('08-created')
+    note('SAVED_LOCS_CREATE ok (UI add + default badge)')
+
+    STAGE = 'SAVED_LOCS_EDIT'
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'edit', 'Edit', 15):
+        fail('Edit control not found')
+    if not ui_wait_pred(lambda t, d, c: 'latitude' in t.lower()
+                        or 'save changes' in t.lower(), 30):
+        snap('savedlocs-edit-nomodal'); dump_logcat()
+        fail('edit modal did not open')
+    if not fill_labelled('address', '2 E2E Ave, Manila', 'edit-address'):
+        snap('savedlocs-edit-fill'); dump_logcat()
+        fail('could not edit the address field')
+    dismiss_keyboard(); time.sleep(0.5)
+    if not tap_bottom_text('save changes', 'Save Changes'):
+        snap('savedlocs-edit-save'); dump_logcat()
+        fail('Save Changes button not found')
+    if not ui_wait(['2 e2e ave'], 60):
+        snap('savedlocs-edit-verify'); dump_logcat()
+        fail('edited address did not appear on the card')
+    note('SAVED_LOCS_EDIT ok (UI edit persisted)')
+
+    STAGE = 'SAVED_LOCS_DEFAULT'
+    # Second location via the FAB so the 'Set Default' control appears.
+    open_add_modal()
+    if not ui_wait_pred(lambda t, d, c: 'latitude' in t.lower(), 30):
+        snap('savedlocs-modal2'); dump_logcat()
+        fail('add modal did not open for second location')
+    fill_loc_modal('E2E Work', '9 E2E Rd, Manila')
+    if not tap_bottom_text('add location', 'Add Location (save)'):
+        fail('add modal save button not found (2nd)')
+    if not ui_wait(['e2e work'], 60):
+        snap('savedlocs-second-fail'); dump_logcat()
+        fail('second location did not appear')
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'set default',
+                    'Set Default', 15):
+        snap('savedlocs-no-setdefault'); dump_logcat()
+        fail('Set Default control not found')
+    time.sleep(3)
+    ui_dump()
+    badge_y, work_y, home_y = node_y('default'), node_y('e2e work'), node_y('e2e home')
+    if badge_y == -1 or work_y == -1 \
+            or abs(badge_y - work_y) > abs(badge_y - home_y if home_y != -1 else 0):
+        snap('savedlocs-default-fail'); dump_logcat()
+        fail(f'Default badge did not move to E2E Work '
+             f'(badge_y={badge_y} work_y={work_y} home_y={home_y})')
+    snap('09-default')
+    note('SAVED_LOCS_DEFAULT ok (badge moved to E2E Work)')
+
+    STAGE = 'SAVED_LOCS_RESTART'
+    back_to_dashboard()
+    go_saved_locations()
+    ui_dump()
+    if not (find_node(lambda t, d, c: 'e2e home' in t.lower())
+            and find_node(lambda t, d, c: 'e2e work' in t.lower())):
+        snap('savedlocs-restart-fail'); dump_logcat()
+        fail(f'saved locations did not survive restart: {visible_texts(14)}')
+    snap('10-restart')
+    note('SAVED_LOCS_RESTART ok (both rows persisted)')
+
+    # ── Booking with a saved-location chip ───────────────────────────────
+    STAGE = 'BOOKING_OPEN'
+    # back to the Home tab first — we're on the Saved Locations stack screen
+    sh('adb', 'shell', 'input', 'keyevent', '4', check=False)
+    time.sleep(2)
+    tap_node(lambda t, d, c: t.strip().lower() == 'home', 'Home tab', 10)
+    open_booking_form()
 
     STAGE = 'BOOKING_FORM'
     time.sleep(3)
     snap('05-form')
     grant_dialogs()
     note(f'form texts: {visible_texts(16)}')
-    # GPS location is required by the original form ("Use Current Location").
-    # The form is a ScrollView — scroll until the control is on screen.
-    gps_ok = False
-    for _ in range(12):
-        ui_dump()
-        if find_node(lambda t, d, c: 'current location' in t.lower()
-                     or 'gps coordinates captured' in t.lower()):
-            gps_ok = True
-            break
-        grant_dialogs()
-        scroll_down(1)
-    if not gps_ok:
-        snap('booking-no-gps'); dump_logcat()
-        fail('GPS location control not found on booking form')
+    # The saved-location chip sets coords without a GPS fix — the primary
+    # path on hosted emulators (fused location never produces a fix).
     loc_ok = find_node(lambda t, d, c: 'gps coordinates captured' in t.lower())
-    # Preferred: seeded saved-location chip — sets coords without a GPS fix.
-    if not loc_ok and HAVE_SAVED_LOC:
+    if not loc_ok:
         for _ in range(10):
             ui_dump()
-            if find_node(lambda t, d, c: 'e2e home' in t.lower()):
-                tap_node(lambda t, d, c: 'e2e home' in t.lower(), 'E2E Home')
+            if find_node(lambda t, d, c: 'e2e work' in t.lower()
+                         or 'e2e home' in t.lower()):
+                tap_node(lambda t, d, c: 'e2e work' in t.lower(), 'E2E Work')
                 time.sleep(2)
                 loc_ok = True
                 note('saved-location chip selected (coords set, no GPS)')
                 break
+            # A swipe can jump past the chips into the options — if the GPS
+            # row is already visible, rescan the band just above it.
+            if 'current location' in UI_XML.lower():
+                sh('adb', 'shell', 'input', 'swipe', '540', '700', '540',
+                   '1400', '350', check=False)
+                time.sleep(1.5)
+                ui_dump()
+                if find_node(lambda t, d, c: 'e2e work' in t.lower()
+                             or 'e2e home' in t.lower()):
+                    tap_node(lambda t, d, c: 'e2e work' in t.lower(),
+                             'E2E Work')
+                    time.sleep(2)
+                    loc_ok = True
+                    note('saved-location chip selected (coords set, no GPS)')
+                    break
             grant_dialogs()
             scroll_down(1)
     # Fallback: GPS detect (works on devices; flaky on hosted emulators).
@@ -735,9 +1061,87 @@ def main():
     grant_dialogs()
     note('BOOKING_CONFIRM ok')
 
+    # ── Delete a location through the UI ─────────────────────────────────
+    STAGE = 'SAVED_LOCS_DELETE'
+    back_to_dashboard()
+    go_saved_locations()
+    ui_dump()
+    home_y = node_y('e2e home')
+    if home_y == -1:
+        snap('savedlocs-del-prefail'); dump_logcat()
+        fail('E2E Home card missing before delete')
+    # Its card's Delete button is the 'Delete' node closest below the name.
+    dels = [(x, y) for x, y, _n in find_all_nodes(
+        lambda t, d, c: t.strip().lower() == 'delete') if home_y < y < home_y + 500]
+    if not dels:
+        snap('savedlocs-del-btn'); dump_logcat()
+        fail('Delete button not found under the E2E Home card')
+    tap_xy(*min(dels, key=lambda p: p[1] - home_y))
+    note('tapped Delete on E2E Home')
+    # Alert: 'Delete Location' / 'Delete "E2E Home"?' -> confirm 'Delete'.
+    if not ui_wait_pred(lambda t, d, c: 'delete location' in t.lower(), 20):
+        snap('savedlocs-no-confirm'); dump_logcat()
+        fail('delete confirmation alert did not appear')
+    ui_dump()
+    title_y = node_y('delete location')
+    dels = [(x, y) for x, y, _n in find_all_nodes(
+        lambda t, d, c: t.strip().lower() == 'delete')
+        if title_y < y < title_y + 400]
+    if not dels:
+        snap('savedlocs-confirm-btn'); dump_logcat()
+        fail('confirm Delete button not found in the alert')
+    tap_xy(*min(dels, key=lambda p: p[1]))
+    time.sleep(4)
+    ui_dump()
+    if find_node(lambda t, d, c: 'e2e home' in t.lower()):
+        snap('savedlocs-del-fail'); dump_logcat()
+        fail('E2E Home still listed after UI delete')
+    if not find_node(lambda t, d, c: 'e2e work' in t.lower()):
+        snap('savedlocs-del-collateral'); dump_logcat()
+        fail('E2E Work missing after deleting E2E Home')
+    snap('11-deleted')
+    note('SAVED_LOCS_DELETE ok (row gone from the screen)')
+
+    # ── Deleted row must also be gone from the booking picker ────────────
+    STAGE = 'PICKER_VERIFY'
+    back_to_dashboard()
+    open_booking_form()
+    STAGE = 'PICKER_VERIFY'
+    def scan_chips():
+        ui_dump()
+        w = bool(find_node(lambda t, d, c: 'e2e work' in t.lower()))
+        h = bool(find_node(lambda t, d, c: 'e2e home' in t.lower()))
+        return w, h
+
+    found_work = found_home = False
+    for _ in range(12):
+        w, h = scan_chips()
+        found_work, found_home = found_work or w, found_home or h
+        if found_work or 'current location' in UI_XML.lower():
+            break  # past/below the saved-locations group — checked enough
+        grant_dialogs()
+        scroll_down(1)
+    if not found_work:
+        # A single swipe can jump past the whole chips group — rescan the
+        # band just above the options before failing.
+        sh('adb', 'shell', 'input', 'swipe', '540', '700', '540', '1400',
+           '350', check=False)
+        time.sleep(1.5)
+        w, h = scan_chips()
+        found_work, found_home = found_work or w, found_home or h
+    snap('12-picker')
+    if found_home:
+        dump_logcat()
+        fail('deleted E2E Home still appears in the booking picker')
+    if not found_work:
+        dump_logcat()
+        fail('E2E Work chip missing from the booking picker')
+    note('PICKER_VERIFY ok (deleted row absent, remaining chip present)')
+
     dump_logcat()
     sh('adb', 'shell', 'am', 'force-stop', PKG, check=False)
-    note('E2E complete: launch + signin + dashboard + booking against staging')
+    note('E2E complete: signin + saved-locations CRUD + restart + '
+         'booking w/ chip + delete vs staging')
     sys.exit(0)
 
 
