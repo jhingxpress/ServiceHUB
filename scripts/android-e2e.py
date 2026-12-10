@@ -464,14 +464,35 @@ def el_y1(el):
 
 
 def fill_labelled(label_prefix, value, lab):
-    """Fill the EditText directly below the label starting with
-    `label_prefix` — survives modal scroll (indices shift)."""
+    """Fill the EditText below the label starting with `label_prefix` and
+    horizontally nearest it — lat/lng labels share a row, so y alone can
+    pick the wrong side."""
     def get():
-        ly = node_y_pred(lambda t, d, c: t.strip().lower()
-                         .startswith(label_prefix))
-        if ly == -1:
+        try:
+            root = ET.fromstring(UI_XML)
+        except ET.ParseError:
             return []
-        return [el for el in sorted_edits() if el_y1(el) > ly][:1]
+        lx = ly = None
+        for el in root.iter('node'):
+            if (el.get('text') or '').strip().lower().startswith(label_prefix):
+                m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                             el.get('bounds') or '')
+                if m:
+                    x1, y1, x2, y2 = map(int, m.groups())
+                    lx, ly = (x1 + x2) // 2, y1
+                    break
+        if ly is None:
+            return []
+        cands = []
+        for el in sorted_edits():
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                         el.get('bounds') or '')
+            if not m:
+                continue
+            x1, y1, x2, y2 = map(int, m.groups())
+            if y1 > ly:
+                cands.append((abs((x1 + x2) // 2 - lx), el))
+        return [c[1] for c in sorted(cands, key=lambda p: p[0])][:1]
     return fill_field_at(get, 0, value, lab)
 
 
@@ -915,9 +936,14 @@ def main():
     if not tap_bottom_text('add location', 'Add Location (save)'):
         snap('savedlocs-no-save'); dump_logcat()
         fail('add modal save button not found')
-    if not ui_wait(['e2e home'], 60):
+    # 'e2e home' alone can match the name field inside a still-open modal —
+    # require the card's action row too.
+    if not ui_wait_pred(lambda t, d, c: 'e2e home' in t.lower(), 60):
         snap('savedlocs-create-fail'); dump_logcat()
         fail('created location did not appear on the list')
+    if not ui_wait_pred(lambda t, d, c: t.strip().lower() == 'edit', 30):
+        snap('savedlocs-no-card'); dump_logcat()
+        fail('location card (Edit/Delete row) not rendered')
     ui_dump()
     if not find_node(lambda t, d, c: t.strip().lower() == 'default'):
         snap('savedlocs-no-badge'); dump_logcat()
