@@ -9,8 +9,10 @@ Stages: LAUNCH -> SIGNIN -> DASHBOARD -> SAVED_LOCS_CREATE -> SAVED_LOCS_EDIT
 -> BOOKING_CONFIRM -> SAVED_LOCS_DELETE -> PICKER_VERIFY.
 A stage marked FAIL stops the run (exit 1); evidence is uploaded either way.
 """
+import datetime
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -25,6 +27,8 @@ APK = os.environ.get('APK_PATH', 'android/app/build/outputs/apk/debug/app-debug.
 PKG = 'com.servicehub.app'
 EMAIL = os.environ.get('E2E_EMAIL', '')
 PASSWORD = os.environ.get('E2E_PASSWORD', '')
+PROV_EMAIL = os.environ.get('E2E_PROVIDER_EMAIL', '')
+PROV_PASSWORD = os.environ.get('E2E_PROVIDER_PASSWORD', '')
 
 STAGE = 'BOOT'
 
@@ -305,21 +309,79 @@ def dump_logcat():
         pass
 
 
-def api_session():
+def api_session(email=None, password=None):
     """API login for setup-only calls. Returns (token, user_id)."""
     base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
-    if not base or not EMAIL or not PASSWORD:
+    email = email or EMAIL
+    password = password or PASSWORD
+    if not base or not email or not password:
         return None, None
     try:
         req = urllib.request.Request(
             f'{base}/v1/auth/login',
-            data=json.dumps({'email': EMAIL, 'password': PASSWORD}).encode(),
+            data=json.dumps({'email': email, 'password': password}).encode(),
             headers={'Content-Type': 'application/json'})
         body = json.loads(urllib.request.urlopen(req, timeout=30).read())
         return body['access_token'], body['user']['id']
     except Exception as e:
         note(f'api login failed: {str(e)[:120]}')
         return None, None
+
+
+def api_create_booking(tok, provider_id):
+    """Setup only: create a pending booking assigned to provider_id so the
+    provider UI flow has a request to work. Returns (booking_id, address)."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    if not tok or not provider_id:
+        return None, None
+    addr = f'{random.randint(10, 99)} E2E Provider Rd, Manila'
+    key = f'e2e-prov-{int(time.time())}'
+    tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/rest/bookings',
+            data=json.dumps({
+                'provider_id': provider_id, 'address': addr,
+                'notes': 'e2e provider flow', 'client_key': key,
+                'scheduled_date': tomorrow, 'scheduled_time': '10:00',
+                'total_amount': 150,
+            }).encode(),
+            headers={'Content-Type': 'application/json',
+                     'Authorization': f'Bearer {tok}'},
+            method='POST')
+        body = json.loads(urllib.request.urlopen(req, timeout=30).read())
+        bid = (body.get('rows') or [{}])[0].get('id')
+        note(f'api booking seeded: id={str(bid)[:8]} addr={addr}')
+        return bid, addr
+    except Exception as e:
+        note(f'api booking seed failed: {str(e)[:120]}')
+        return None, None
+
+
+def api_booking_state(tok, booking_id):
+    """Verification: read the booking + customer notifications via REST."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    if not tok or not booking_id:
+        return None, []
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/rest/bookings',
+            headers={'Authorization': f'Bearer {tok}'})
+        rows = json.loads(urllib.request.urlopen(req, timeout=30).read()) \
+            .get('rows', [])
+        b = next((r for r in rows if r.get('id') == booking_id), None)
+        req = urllib.request.Request(
+            f'{base}/v1/rest/notifications',
+            headers={'Authorization': f'Bearer {tok}'})
+        notifs = json.loads(urllib.request.urlopen(req, timeout=30).read()) \
+            .get('rows', [])
+        mine = [n for n in notifs
+                if n.get('booking_id') == booking_id
+                or booking_id in json.dumps(n.get('data') or {})]
+        return b, mine
+    except Exception as e:
+        note(f'api booking state failed: {str(e)[:120]}')
+        return None, []
 
 
 def saved_locs_api_state(tok):
@@ -752,17 +814,19 @@ def main():
                 return True
         return False
 
-    def do_signin():
+    def do_signin(email=None, password=None):
+        email = email or EMAIL
+        password = password or PASSWORD
         if not ui_wait_pred(lambda t, d, c: 'EditText' in c, 60):
             snap('signin-no-fields'); dump_logcat()
             fail('no EditText fields on login screen')
-        if not fill_field(0, EMAIL, 'email'):
+        if not fill_field(0, email, 'email'):
             snap('signin-email'); dump_logcat()
             fail('could not fill the email field')
         # Close the IME before locating the password field (adjustResize
         # moves it)
         dismiss_keyboard(); time.sleep(0.8)
-        if not fill_field(1, PASSWORD, 'password', masked=True):
+        if not fill_field(1, password, 'password', masked=True):
             snap('signin-pw'); dump_logcat()
             fail('could not fill the password field')
         dismiss_keyboard(); time.sleep(0.5)
@@ -779,7 +843,7 @@ def main():
                '350', check=False)
             time.sleep(1.2)
 
-    def wait_dashboard():
+    def wait_dashboard(extra_markers=()):
         # If sign-in didn't fire (tap swallowed) or failed silently, the
         # login screen persists — retry the Login tap once after ~45s, then
         # keep waiting.
@@ -787,14 +851,14 @@ def main():
         retried = False
         matched = False
         texts = []
+        markers = ['search services', 'categories', 'dashboard',
+                   'good morning', 'good afternoon', 'good evening',
+                   'bookings', 'services near', 'featured providers',
+                   *extra_markers]
         while time.time() < deadline:
             ui_dump()
             low = UI_XML.lower()
-            if any(s in low for s in ['search services', 'categories',
-                                      'dashboard', 'good morning',
-                                      'good afternoon', 'good evening',
-                                      'bookings', 'services near',
-                                      'featured providers']):
+            if any(s in low for s in markers):
                 matched = True
                 break
             if (not retried and time.time() > deadline - 240
@@ -1322,6 +1386,124 @@ def main():
         dump_logcat()
         fail('E2E Work chip missing from the booking picker')
     note('PICKER_VERIFY ok (deleted row absent, remaining chip present)')
+
+    # ── Provider booking workflow (original UI) ────────────────────────
+    # API setup only: provider login + a pending booking assigned to it.
+    # Everything user-visible below is driven through Jhing's screens.
+    STAGE = 'PROVIDER_SEED'
+    ptok, prov_uid = api_session(PROV_EMAIL, PROV_PASSWORD)
+    if not ptok or not prov_uid:
+        snap('prov-login'); dump_logcat()
+        fail('provider api login failed — cannot seed the request')
+    bid, baddr = api_create_booking(_tok, prov_uid)
+    if not bid:
+        snap('prov-seed'); dump_logcat()
+        fail('could not seed a pending booking for the provider')
+    note(f'PROVIDER_SEED ok (booking {bid[:8]} for {PROV_EMAIL})')
+
+    STAGE = 'PROVIDER_SIGNIN'
+    # Fresh session: pm clear wipes the customer login; the sign-in itself
+    # is driven through the same login screen as the customer flow.
+    sh('adb', 'shell', 'pm', 'clear', PKG)
+    time.sleep(3)
+    for perm in ['android.permission.ACCESS_FINE_LOCATION',
+                 'android.permission.ACCESS_COARSE_LOCATION',
+                 'android.permission.POST_NOTIFICATIONS']:
+        sh('adb', 'shell', 'pm', 'grant', PKG, perm, check=False)
+    sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity',
+       check=False)
+    if not ui_wait_pred(lambda t, d, c: 'EditText' in c
+                        or 'welcome back' in t.lower(), 240):
+        snap('prov-launch'); dump_logcat()
+        fail('login screen did not appear after provider relaunch')
+    do_signin(PROV_EMAIL, PROV_PASSWORD)
+    wait_dashboard(extra_markers=('requests', 'earnings', 'schedule',
+                                  'active jobs', 'settings'))
+    note('PROVIDER_SIGNIN ok (provider dashboard)')
+
+    STAGE = 'PROVIDER_REQUEST'
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'requests',
+                    'Requests tab', 15):
+        snap('prov-no-requests-tab'); dump_logcat()
+        fail('Requests tab not found')
+    found = False
+    for _ in range(10):
+        ui_dump()
+        if find_node(lambda t, d, c: 'e2e provider rd' in t.lower()):
+            found = True
+            break
+        grant_dialogs()
+        scroll_down(1)
+    if not found:
+        snap('prov-no-request'); dump_logcat()
+        fail('seeded request not in the provider Requests list '
+             f'(booking={bid[:8]})')
+    if not tap_node(lambda t, d, c: 'e2e provider rd' in t.lower(),
+                    'e2e request card', 15):
+        snap('prov-card-tap'); dump_logcat()
+        fail('could not tap the request card')
+    if not ui_wait_pred(
+            lambda t, d, c: 'accept booking' in t.lower()
+            or 'reject booking' in t.lower()
+            or 'booking detail' in t.lower(), 60):
+        snap('prov-no-detail'); dump_logcat()
+        fail('booking detail did not open from the request card')
+    note('PROVIDER_REQUEST ok (detail opened, pending)')
+
+    STAGE = 'PROVIDER_TRANSITIONS'
+    # Original detail-screen chain; every step is Alert-confirmed.
+    steps = [
+        ('accept booking', 'accepted'),
+        ('mark on the way', 'on the way'),
+        ('mark arrived', 'arrived'),
+        ('start job', 'in progress'),
+        ('mark as completed', 'completed'),
+    ]
+    for btn, expect in steps:
+        hit = False
+        for _ in range(8):
+            ui_dump()
+            if find_node(lambda t, d, c: t.strip().lower() == btn):
+                tap_node(lambda t, d, c: t.strip().lower() == btn, btn, 5)
+                hit = True
+                break
+            if expect in UI_XML.lower():
+                hit = True   # already advanced past this step
+                break
+            grant_dialogs()
+            scroll_down(1)
+        if not hit:
+            snap('prov-no-btn'); dump_logcat()
+            fail(f'provider transition button not found: {btn} '
+                 f'(expecting {expect})')
+        if ui_wait_pred(
+                lambda t, d, c: t.strip().lower() == 'confirm', 20):
+            tap_node(lambda t, d, c: t.strip().lower() == 'confirm',
+                     'Confirm', 10)
+        if not ui_wait_pred(
+                lambda t, d, c: expect in t.lower(), 60):
+            snap('prov-transition'); dump_logcat()
+            fail(f'booking did not reach {expect} after {btn} '
+                 f'(api status='
+                 f'{(api_booking_state(_tok, bid)[0] or {}).get("status")})')
+        grant_dialogs()
+        note(f'provider transition ok -> {expect}')
+    snap('13-provider-completed')
+    note('PROVIDER_TRANSITIONS ok (pending -> completed)')
+
+    STAGE = 'PROVIDER_VERIFY'
+    b, notifs = api_booking_state(_tok, bid)
+    if not b or b.get('status') != 'completed':
+        snap('prov-verify'); dump_logcat()
+        fail(f'customer view: booking status={b and b.get("status")} '
+             f'expected completed')
+    if not any('complet' in ((n.get('title') or '')
+                             + (n.get('type') or '')).lower()
+               for n in notifs):
+        note('PROVIDER_VERIFY note: no completion notification row found '
+             'for the customer (status itself is correct)')
+    else:
+        note('PROVIDER_VERIFY ok (customer sees completed + notification)')
 
     dump_logcat()
     sh('adb', 'shell', 'am', 'force-stop', PKG, check=False)

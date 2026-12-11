@@ -52,6 +52,7 @@ jobs:
     env:
       EXPO_PUBLIC_API_BASE: https://134.255.225.158:8443/api
       E2E_EMAIL: customer1@staging.servicehub.local
+      E2E_PROVIDER_EMAIL: provider1@staging.servicehub.local
       APK_PATH: android/app/build/outputs/apk/release/app-release.apk
       # Same anon vars as assembleDebug so the bundle is comparable.
       EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
@@ -107,8 +108,11 @@ jobs:
             "$VPS_DEPLOY_USER@$VPS_HOST" \
             "sudo -n /usr/local/sbin/servicehub-deploy seed-env" > seed.env
           PW=$(sed -n 's/^SEED_CUSTOMER_PASSWORD=//p' seed.env)
+          PPW=$(sed -n 's/^SEED_PROVIDER_PASSWORD=//p' seed.env)
           [ -n "$PW" ] || { echo "seed password unavailable"; exit 1; }
+          [ -n "$PPW" ] || { echo "provider seed password unavailable"; exit 1; }
           echo "E2E_PASSWORD=$PW" >> "$GITHUB_ENV"
+          echo "E2E_PROVIDER_PASSWORD=$PPW" >> "$GITHUB_ENV"
           rm -f seed.env
           echo "seed credential fetched"
       - name: assembleRelease (staging backend, embedded bundle)
