@@ -353,6 +353,10 @@ def api_create_booking(tok, provider_id):
         bid = (body.get('rows') or [{}])[0].get('id')
         note(f'api booking seeded: id={str(bid)[:8]} addr={addr}')
         return bid, addr
+    except urllib.error.HTTPError as e:
+        note(f'api booking seed failed: HTTP {e.code} '
+             f'{e.read()[:200]!r}')
+        return None, None
     except Exception as e:
         note(f'api booking seed failed: {str(e)[:120]}')
         return None, None
@@ -1391,6 +1395,11 @@ def main():
     # API setup only: provider login + a pending booking assigned to it.
     # Everything user-visible below is driven through Jhing's screens.
     STAGE = 'PROVIDER_SEED'
+    # The customer token from run start is long past its TTL by now —
+    # mint a fresh one for setup + verification calls.
+    _tok, _uid = api_session()
+    if not _tok:
+        note('customer api re-login failed')
     ptok, prov_uid = api_session(PROV_EMAIL, PROV_PASSWORD)
     if not ptok or not prov_uid:
         snap('prov-login'); dump_logcat()
