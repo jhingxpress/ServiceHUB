@@ -20,8 +20,10 @@ export interface GuardFail {
   error: string;
 }
 
-// Chain shapers that carry no row predicate — harmless on writes.
-const NON_PREDICATES = new Set(['order', 'limit', 'range', 'offset']);
+// All REST tables use uuid primary keys — an id predicate in any other
+// shape would either error server-side or, worse, be silently dropped.
+const UUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 export function guardWriteFilters(ops: QOp[] = []): GuardOk | GuardFail {
   const filters: GuardOk['filters'] = [];
@@ -33,11 +35,20 @@ export function guardWriteFilters(ops: QOp[] = []): GuardOk | GuardFail {
     if (o.type === 'eq' || (o.type === 'filter' && o.args[1] === 'eq')) {
       const col = o.args[0];
       const val = o.type === 'eq' ? o.args[1] : o.args[2];
-      if (col === 'id') id = val;
-      else filters.push({ col, op: 'eq', val });
+      if (col === 'id') {
+        if (typeof val !== 'string' || !UUID_RE.test(val))
+          return { ok: false, error: 'malformed id predicate' };
+        if (id !== undefined && id !== val)
+          return { ok: false, error: 'conflicting id predicates' };
+        id = val;
+      } else {
+        filters.push({ col, op: 'eq', val });
+      }
       continue;
     }
-    if (NON_PREDICATES.has(o.type)) continue;
+    // Modifiers the backend cannot honor on writes (order/limit/range/
+    // offset) are rejected rather than dropped — a dropped limit would
+    // silently widen the write to every matching row.
     return {
       ok: false,
       error: `unsupported write filter: ${o.type}(${o.args?.[0] ?? ''})`,

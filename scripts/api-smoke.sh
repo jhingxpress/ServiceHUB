@@ -290,6 +290,15 @@ ck "concurrent winner is A or B" "$(SLOCLIST | python3 -c "import sys,json;d=jso
 ck "notif user_id+is_read filters -> 200" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_read\":true},\"filters\":[{\"col\":\"user_id\",\"op\":\"eq\",\"val\":\"$ME1\"},{\"col\":\"is_read\",\"op\":\"eq\",\"val\":false}]}")" 200
 ck "notif type filter -> 200" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_read\":true},\"filters\":[{\"col\":\"type\",\"op\":\"eq\",\"val\":\"chat_message\"}]}")" 200
 ck "notif rejected col still 403" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/notifications -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"patch\":{\"is_read\":true},\"filters\":[{\"col\":\"title\",\"op\":\"eq\",\"val\":\"x\"}]}")" 403
+# DELETE boundary: every supported predicate is enforced in the WHERE —
+# an extra condition that doesn't match must leave the row intact; an
+# unsupported one rejects before writing.
+ck "delete with unmatched extra predicate -> deleted 0" "$(curl -s -X DELETE $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SAID\",\"filters\":[{\"col\":\"customer_id\",\"op\":\"eq\",\"val\":\"$BOGUS\"}]}" | J "['deleted']")" 0
+ck "row A intact after unmatched delete" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(any(r['id']=='$SAID' for r in d['rows']))")" True
+ck "delete with unsupported filter col -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SAID\",\"filters\":[{\"col\":\"notes\",\"op\":\"eq\",\"val\":\"x\"}]}")" 403
+ck "delete with non-eq op -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SAID\",\"filters\":[{\"col\":\"is_default\",\"op\":\"neq\",\"val\":false}]}")" 403
+ck "row A intact after rejected deletes" "$(SLOCLIST | python3 -c "import sys,json;d=json.load(sys.stdin);print(any(r['id']=='$SAID' for r in d['rows']))")" True
+ck "delete with matching extra predicate works" "$(curl -s -X DELETE $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$SBID\",\"filters\":[{\"col\":\"customer_id\",\"op\":\"eq\",\"val\":\"$ME1\"}]}" | J "['deleted']")" 1
 # Cleanup smoke rows so reruns stay deterministic.
 for RID in "$SAID" "$SBID"; do
   curl -s -X DELETE $B/v1/rest/saved_locations -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"id\":\"$RID\"}" > /dev/null

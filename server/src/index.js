@@ -953,12 +953,25 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
 // Deletes: saved_locations own rows only (SavedLocationsScreen.delete()).
 fastify.delete('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply) => {
   const { table } = req.params;
-  const { id } = req.body || {};
+  const { id, filters } = req.body || {};
   if (table !== 'saved_locations' || !id)
     return reply.code(403).send({ error: 'deletes not allowed' });
+  // Same fail-closed rule as PATCH: every predicate must be an eq on a
+  // column the write path supports, and every one is enforced in the
+  // WHERE — an extra condition that doesn't match must leave the row.
+  const DEL_FILTER_COLS = new Set(['id', 'customer_id', 'is_default',
+                                   'is_primary']);
+  if ((filters || []).some(
+    (f) => !DEL_FILTER_COLS.has(f.col) || (f.op && f.op !== 'eq')))
+    return reply.code(403).send({ error: 'unsupported filter' });
+  let where = 'id=$1 AND user_id=$2';
+  const params = [id, req.user.sub];
+  for (const f of filters || []) {
+    params.push(f.val);
+    where += ` AND "${f.col}"=$${params.length}`;
+  }
   const { rowCount } = await pool.query(
-    'DELETE FROM saved_locations WHERE id=$1 AND user_id=$2',
-    [id, req.user.sub]);
+    `DELETE FROM saved_locations WHERE ${where}`, params);
   return { deleted: rowCount };
 });
 
