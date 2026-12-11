@@ -439,6 +439,33 @@ def api_notifications(tok):
         return []
 
 
+def ensure_chat_room(thread_marker):
+    """Drive the UI into the ChatRoom and confirm the room marker
+    ('Booking conversation' header sub) — the room dropped to the thread
+    list mid-attempt once on the emulator, so this reopens when needed."""
+    def room_open():
+        return bool(find_node(
+            lambda t, d, c: 'booking conversation' in t.lower())) \
+            and bool(find_node(lambda t, d, c: 'EditText' in c))
+    for _ in range(4):
+        ui_dump()
+        if room_open():
+            return True
+        # On the Messages list the thread card is tappable by its preview.
+        if find_node(lambda t, d, c: thread_marker.lower() in t.lower()):
+            tap_node(lambda t, d, c: thread_marker.lower() in t.lower(),
+                     'chat thread', 5, refresh=False)
+            time.sleep(3)
+            continue
+        # Somewhere else entirely — back out and come in via the tab.
+        sh('adb', 'shell', 'input', 'keyevent', '4', check=False)
+        time.sleep(1.5)
+        tap_node(lambda t, d, c: t.strip().lower() == 'messages',
+                 'Messages tab', 8, refresh=True, quiet=True)
+        time.sleep(2)
+    return False
+
+
 def chat_send(msg):
     """Type into the open ChatRoom input and tap the icon-only send button
     (the clickable node immediately right of the EditText)."""
@@ -448,7 +475,13 @@ def chat_send(msg):
                     if 'EditText' in (el.get('class') or '')]
         except ET.ParseError:
             return []
-    if not fill_field_at(etexts, 0, msg, 'chat input'):
+    for _attempt in range(3):
+        if not fill_field_at(etexts, 0, msg, 'chat input'):
+            if not ensure_chat_room('e2e'):
+                return False
+            continue
+        break
+    else:
         return False
     for _ in range(6):
         ui_dump()
@@ -1731,14 +1764,9 @@ def main():
     if not ui_wait_pred(lambda t, d, c: 'e2e p2c seed' in t.lower(), 60):
         snap('chat-no-thread'); dump_logcat()
         fail('seeded thread not in customer Messages list')
-    if not tap_node(lambda t, d, c: 'e2e p2c seed' in t.lower(),
-                    'chat thread', 15):
-        snap('chat-thread-tap'); dump_logcat()
-        fail('could not tap the chat thread')
-    if not ui_wait_pred(lambda t, d, c: 'type a message' in t.lower()
-                        or 'EditText' in c, 45):
+    if not ensure_chat_room('e2e p2c seed'):
         snap('chat-no-room'); dump_logcat()
-        fail('ChatRoom did not open')
+        fail('ChatRoom did not open / stay open')
     if not ui_wait_pred(lambda t, d, c: 'e2e p2c seed' in t.lower(), 30):
         snap('chat-no-seed'); dump_logcat()
         fail('seed message not rendered in the open room')
@@ -1759,7 +1787,18 @@ def main():
     if not api_send_message(ptok, bid, live_msg):
         snap('chat-inject'); dump_logcat()
         fail('could not inject the live message')
-    if not ui_wait_pred(lambda t, d, c: live_msg.lower() in t.lower(), 60):
+    live_ok = False
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        ui_dump()
+        # Both must be in the SAME dump — the list preview also contains
+        # the text, so the room marker proves the room is open.
+        if find_node(lambda t, d, c: 'booking conversation' in t.lower()) \
+                and find_node(lambda t, d, c: live_msg.lower() in t.lower()):
+            live_ok = True
+            break
+        time.sleep(3)
+    if not live_ok:
         snap('chat-no-live'); dump_logcat()
         fail('open room did not surface the injected message (poll broken)')
     note('CHAT_RECV ok (poll delivered message with room open)')
@@ -1767,9 +1806,7 @@ def main():
     STAGE = 'CHAT_HISTORY'
     sh('adb', 'shell', 'input', 'keyevent', '4', check=False)  # room -> list
     time.sleep(2)
-    if not tap_node(lambda t, d, c: 'e2e' in t.lower()
-                    and ('live' in t.lower() or 'seed' in t.lower()),
-                    'chat thread', 20):
+    if not ensure_chat_room('e2e'):
         snap('chat-reopen'); dump_logcat()
         fail('could not reopen the chat thread')
     if not ui_wait_pred(
@@ -1807,10 +1844,7 @@ def main():
     if not ui_wait_pred(lambda t, d, c: 'e2e' in t.lower(), 60):
         snap('chat-prov-no-thread'); dump_logcat()
         fail('provider conversation list empty')
-    if not tap_node(lambda t, d, c: 'e2e' in t.lower(), 'provider thread', 15):
-        snap('chat-prov-tap'); dump_logcat()
-        fail('could not open the provider chat thread')
-    if not ui_wait_pred(lambda t, d, c: 'EditText' in c, 45):
+    if not ensure_chat_room('e2e'):
         snap('chat-prov-room'); dump_logcat()
         fail('provider ChatRoom did not open')
     if not ui_wait_pred(lambda t, d, c: c2p_msg.lower() in t.lower(), 45):
@@ -1847,8 +1881,7 @@ def main():
     if not ui_wait_pred(lambda t, d, c: p2c2_msg.lower() in t.lower(), 60):
         snap('chat-rd-no-thread'); dump_logcat()
         fail('thread preview did not show the latest provider reply')
-    if not tap_node(lambda t, d, c: p2c2_msg.lower() in t.lower(),
-                    'chat thread', 15):
+    if not ensure_chat_room(p2c2_msg):
         snap('chat-rd-tap'); dump_logcat()
         fail('could not reopen the thread')
     if not ui_wait_pred(lambda t, d, c: p2c2_msg.lower() in t.lower(), 45):
