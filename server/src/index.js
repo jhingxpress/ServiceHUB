@@ -755,9 +755,11 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
   }
   if (table === 'messages') {
     // Sender is forced below; receiver must be the other booking party, and
-    // the chat_message notification rides in the same transaction.
-    const b = await loadBookingAuthorized(body.booking_id, req.user);
-    if (!b) return reply.code(404).send({ error: 'booking not found' });
+    // the chat_message notification rides in the same transaction. Same
+    // chat-open gate as POST /v1/bookings/:id/messages — a thread is closed
+    // until a provider is engaged (pending/rejected bookings can't chat).
+    const b = await loadChatBooking(body.booking_id, req.user, reply);
+    if (!b) return;
     const receiver = req.user.sub === b.customer_id ? b.provider_id : b.customer_id;
     const client = await pool.connect();
     try {

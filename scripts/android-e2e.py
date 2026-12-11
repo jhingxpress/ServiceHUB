@@ -389,6 +389,104 @@ def api_booking_state(tok, booking_id):
         return None, []
 
 
+def api_send_message(tok, booking_id, content):
+    """Setup only: post a chat message via the dedicated endpoint."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    if not tok or not booking_id:
+        return None
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/bookings/{booking_id}/messages',
+            data=json.dumps({'content': content}).encode(),
+            headers={'Content-Type': 'application/json',
+                     'Authorization': f'Bearer {tok}'},
+            method='POST')
+        body = json.loads(urllib.request.urlopen(req, timeout=30).read())
+        mid = (body.get('message') or {}).get('id')
+        note(f'api message sent: id={str(mid)[:8]} {content[:24]!r}')
+        return mid
+    except urllib.error.HTTPError as e:
+        note(f'api message failed: {e.code} {e.read()[:160]}')
+        return None
+    except Exception as e:
+        note(f'api message failed: {str(e)[:120]}')
+        return None
+
+
+def api_messages(tok, booking_id):
+    """Verification: read the thread via the dedicated endpoint."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/bookings/{booking_id}/messages?limit=50',
+            headers={'Authorization': f'Bearer {tok}'})
+        return json.loads(urllib.request.urlopen(req, timeout=30).read()) \
+            .get('messages', [])
+    except Exception as e:
+        note(f'api messages failed: {str(e)[:120]}')
+        return []
+
+
+def api_notifications(tok):
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    try:
+        req = urllib.request.Request(f'{base}/v1/rest/notifications',
+            headers={'Authorization': f'Bearer {tok}'})
+        return json.loads(urllib.request.urlopen(req, timeout=30).read()) \
+            .get('rows', [])
+    except Exception as e:
+        note(f'api notifications failed: {str(e)[:120]}')
+        return []
+
+
+def chat_send(msg):
+    """Type into the open ChatRoom input and tap the icon-only send button
+    (the clickable node immediately right of the EditText)."""
+    def etexts():
+        try:
+            return [el for el in ET.fromstring(UI_XML).iter('node')
+                    if 'EditText' in (el.get('class') or '')]
+        except ET.ParseError:
+            return []
+    if not fill_field_at(etexts, 0, msg, 'chat input'):
+        return False
+    for _ in range(6):
+        ui_dump()
+        try:
+            root = ET.fromstring(UI_XML)
+        except ET.ParseError:
+            time.sleep(1.5)
+            continue
+        eb = None
+        for el in root.iter('node'):
+            if 'EditText' in (el.get('class') or ''):
+                m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                             el.get('bounds') or '')
+                if m:
+                    eb = tuple(map(int, m.groups()))
+        if eb:
+            cy = (eb[1] + eb[3]) // 2
+            best = None
+            for el in root.iter('node'):
+                if el.get('clickable') != 'true':
+                    continue
+                m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                             el.get('bounds') or '')
+                if not m:
+                    continue
+                x1, y1, x2, y2 = map(int, m.groups())
+                if x1 >= eb[2] - 30 and y1 <= cy <= y2:
+                    area = (x2 - x1) * (y2 - y1)
+                    if best is None or area < best[0]:
+                        best = (area, (x1 + x2) // 2, (y1 + y2) // 2)
+            if best:
+                tap_xy(best[1], best[2])
+                note(f'tapped chat send at {best[1]},{best[2]}')
+                return True
+        time.sleep(1.5)
+    return False
+
+
 def saved_locs_api_state(tok):
     """Diagnostic: read saved_locations via REST for failure payloads."""
     base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
@@ -1598,6 +1696,188 @@ def main():
     snap('14-customer-completed')
     note('CUSTOMER_VERIFY ok (customer UI shows COMPLETED'
          + (' + location)' if loc_ok else ')'))
+
+    STAGE = 'CHAT_SEED'
+    # Chat reuses the completed booking — CHAT_STATUSES includes completed.
+    # Fresh tokens: the earlier ones were minted ~15-40 min ago.
+    _tok, _uid = api_session()
+    ptok, _ = api_session(PROV_EMAIL, PROV_PASSWORD)
+    if not _tok or not ptok:
+        snap('chat-tokens'); dump_logcat()
+        fail('token refresh failed before chat stages')
+    ts = int(time.time())
+    seed_msg = f'e2e p2c seed {ts}'
+    c2p_msg = f'e2e c2p {ts}'
+    live_msg = f'e2e p2c live {ts}'
+    p2c2_msg = f'e2e p2c2 {ts}'
+    # Setup (API): provider->customer seed so the thread exists in the
+    # customer's Messages list (threads without messages are hidden) and
+    # carries a real unread badge + chat_message notification.
+    if not api_send_message(ptok, bid, seed_msg):
+        snap('chat-seed'); dump_logcat()
+        fail('could not seed the first chat message')
+    note('CHAT_SEED ok (provider->customer seed via API)')
+
+    STAGE = 'CHAT_CUST_OPEN'
+    # Customer session is still live from CUSTOMER_VERIFY. Messages tab ->
+    # thread -> ChatRoom. Opening marks the seed message + its notification
+    # read via markAsRead/markChatNotificationsRead.
+    sh('adb', 'shell', 'input', 'keyevent', '4', check=False)  # detail -> list
+    time.sleep(1.5)
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'messages',
+                    'Messages tab', 20):
+        snap('chat-no-tab'); dump_logcat()
+        fail('Messages tab not found')
+    if not ui_wait_pred(lambda t, d, c: 'e2e p2c seed' in t.lower(), 60):
+        snap('chat-no-thread'); dump_logcat()
+        fail('seeded thread not in customer Messages list')
+    if not tap_node(lambda t, d, c: 'e2e p2c seed' in t.lower(),
+                    'chat thread', 15):
+        snap('chat-thread-tap'); dump_logcat()
+        fail('could not tap the chat thread')
+    if not ui_wait_pred(lambda t, d, c: 'type a message' in t.lower()
+                        or 'EditText' in c, 45):
+        snap('chat-no-room'); dump_logcat()
+        fail('ChatRoom did not open')
+    if not ui_wait_pred(lambda t, d, c: 'e2e p2c seed' in t.lower(), 30):
+        snap('chat-no-seed'); dump_logcat()
+        fail('seed message not rendered in the open room')
+    note('CHAT_CUST_OPEN ok (thread opened via Messages tab)')
+
+    STAGE = 'CHAT_CUST_SEND'
+    if not chat_send(c2p_msg):
+        snap('chat-send'); dump_logcat()
+        fail('could not type/send a message in ChatRoom')
+    if not ui_wait_pred(lambda t, d, c: c2p_msg.lower() in t.lower(), 45):
+        snap('chat-send-verify'); dump_logcat()
+        fail('customer message not rendered after send')
+    note('CHAT_CUST_SEND ok (customer->provider via UI)')
+
+    STAGE = 'CHAT_RECV'
+    # No-manual-refresh proof: inject provider->customer via the API while
+    # the room is open; the VPS 4s poll must surface it on its own.
+    if not api_send_message(ptok, bid, live_msg):
+        snap('chat-inject'); dump_logcat()
+        fail('could not inject the live message')
+    if not ui_wait_pred(lambda t, d, c: live_msg.lower() in t.lower(), 60):
+        snap('chat-no-live'); dump_logcat()
+        fail('open room did not surface the injected message (poll broken)')
+    note('CHAT_RECV ok (poll delivered message with room open)')
+
+    STAGE = 'CHAT_HISTORY'
+    sh('adb', 'shell', 'input', 'keyevent', '4', check=False)  # room -> list
+    time.sleep(2)
+    if not tap_node(lambda t, d, c: 'e2e' in t.lower()
+                    and ('live' in t.lower() or 'seed' in t.lower()),
+                    'chat thread', 20):
+        snap('chat-reopen'); dump_logcat()
+        fail('could not reopen the chat thread')
+    if not ui_wait_pred(
+            lambda t, d, c: live_msg.lower() in t.lower(), 45):
+        snap('chat-no-history'); dump_logcat()
+        fail('message history missing after reopen')
+    if not ui_wait_pred(
+            lambda t, d, c: c2p_msg.lower() in t.lower(), 15):
+        snap('chat-history2'); dump_logcat()
+        fail('own message missing from history after reopen')
+    note('CHAT_HISTORY ok (history survives reopen)')
+
+    STAGE = 'CHAT_PROV'
+    sh('adb', 'shell', 'pm', 'clear', PKG)
+    time.sleep(3)
+    for perm in ['android.permission.ACCESS_FINE_LOCATION',
+                 'android.permission.ACCESS_COARSE_LOCATION',
+                 'android.permission.POST_NOTIFICATIONS']:
+        sh('adb', 'shell', 'pm', 'grant', PKG, perm, check=False)
+    sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity',
+       check=False)
+    if not ui_wait_pred(lambda t, d, c: 'EditText' in c
+                        or 'welcome back' in t.lower(), 240):
+        snap('chat-prov-launch'); dump_logcat()
+        fail('login screen did not appear for provider chat')
+    do_signin(PROV_EMAIL, PROV_PASSWORD)
+    wait_dashboard(extra_markers=('requests', 'earnings', 'schedule',
+                                  'active jobs', 'settings'))
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'messages',
+                    'Messages tab', 20):
+        snap('chat-prov-no-tab'); dump_logcat()
+        fail('provider Messages tab not found')
+    # ProviderMessagesScreen lists conversations (get_provider_conversations)
+    # with last_message preview — the customer's 'e2e c2p' is latest.
+    if not ui_wait_pred(lambda t, d, c: 'e2e' in t.lower(), 60):
+        snap('chat-prov-no-thread'); dump_logcat()
+        fail('provider conversation list empty')
+    if not tap_node(lambda t, d, c: 'e2e' in t.lower(), 'provider thread', 15):
+        snap('chat-prov-tap'); dump_logcat()
+        fail('could not open the provider chat thread')
+    if not ui_wait_pred(lambda t, d, c: 'EditText' in c, 45):
+        snap('chat-prov-room'); dump_logcat()
+        fail('provider ChatRoom did not open')
+    if not ui_wait_pred(lambda t, d, c: c2p_msg.lower() in t.lower(), 45):
+        snap('chat-prov-no-msg'); dump_logcat()
+        fail('customer message not visible in provider room')
+    if not chat_send(p2c2_msg):
+        snap('chat-prov-send'); dump_logcat()
+        fail('provider could not send a reply')
+    if not ui_wait_pred(lambda t, d, c: p2c2_msg.lower() in t.lower(), 45):
+        snap('chat-prov-verify'); dump_logcat()
+        fail('provider reply not rendered after send')
+    note('CHAT_PROV ok (provider read + replied via UI)')
+
+    STAGE = 'CHAT_READ'
+    # Customer reopens: unread badge on the thread -> open -> markAsRead.
+    sh('adb', 'shell', 'pm', 'clear', PKG)
+    time.sleep(3)
+    for perm in ['android.permission.ACCESS_FINE_LOCATION',
+                 'android.permission.ACCESS_COARSE_LOCATION',
+                 'android.permission.POST_NOTIFICATIONS']:
+        sh('adb', 'shell', 'pm', 'grant', PKG, perm, check=False)
+    sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity',
+       check=False)
+    if not ui_wait_pred(lambda t, d, c: 'EditText' in c
+                        or 'welcome back' in t.lower(), 240):
+        snap('chat-cust-launch'); dump_logcat()
+        fail('login screen did not appear for chat read check')
+    do_signin()
+    wait_dashboard()
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'messages',
+                    'Messages tab', 20):
+        snap('chat-rd-no-tab'); dump_logcat()
+        fail('Messages tab not found on reopen')
+    if not ui_wait_pred(lambda t, d, c: p2c2_msg.lower() in t.lower(), 60):
+        snap('chat-rd-no-thread'); dump_logcat()
+        fail('thread preview did not show the latest provider reply')
+    if not tap_node(lambda t, d, c: p2c2_msg.lower() in t.lower(),
+                    'chat thread', 15):
+        snap('chat-rd-tap'); dump_logcat()
+        fail('could not reopen the thread')
+    if not ui_wait_pred(lambda t, d, c: p2c2_msg.lower() in t.lower(), 45):
+        snap('chat-rd-no-msg'); dump_logcat()
+        fail('provider reply not rendered in the room')
+    # markAsRead fires on open (and on each poll refresh). Verify the read
+    # state landed server-side: all messages to the customer is_read, and
+    # the thread's chat_message notifications cleared too. Fresh token —
+    # the seed-time token may be past its 15-min TTL (a 401 would look
+    # like "no unread messages").
+    time.sleep(8)   # let the mark-read PATCH land
+    _tok, _uid = api_session()
+    msgs = api_messages(_tok, bid)
+    if not msgs:
+        snap('chat-msgs-empty'); dump_logcat()
+        fail('api messages read returned nothing — cannot verify read state')
+    to_cust = [m for m in msgs if m.get('receiver_id') == _uid]
+    unread_cust = [m for m in to_cust if not m.get('is_read')]
+    if unread_cust:
+        snap('chat-unread'); dump_logcat()
+        fail(f'{len(unread_cust)} messages still unread after opening room')
+    chat_notifs = [n for n in api_notifications(_tok)
+                   if n.get('type') == 'chat_message'
+                   and ((n.get('data') or {}).get('booking_id') == bid
+                        or n.get('booking_id') == bid)]
+    if any(not n.get('is_read') for n in chat_notifs):
+        snap('chat-notif-unread'); dump_logcat()
+        fail('chat_message notifications still unread after opening room')
+    note('CHAT_READ ok (room opened; messages + notifications read)')
 
     dump_logcat()
     sh('adb', 'shell', 'am', 'force-stop', PKG, check=False)

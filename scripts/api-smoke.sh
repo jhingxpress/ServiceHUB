@@ -235,6 +235,10 @@ ck "rpc get_provider_conversations forbidden for others" "$(curl -s -o /dev/null
 NB2ID=$(echo "$NB2" | J "['booking']['id']")
 ck "pending booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$NB2ID/messages -H "Authorization: Bearer $AT1")" 403
 ck "rejected booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$BID2/messages -H "Authorization: Bearer $AT1")" 403
+# The app's actual write path (.from('messages').insert) must honor the
+# same CHAT_STATUSES gate the dedicated endpoint enforces.
+ck "REST message on pending booking -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$NB2ID\",\"receiver_id\":\"$PROV\",\"content\":\"x\",\"message_type\":\"text\"}")" 403
+ck "REST message on accepted booking -> 201" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":\"smoke chat gate\",\"message_type\":\"text\"}")" 201
 
 P "booking-status race"
 # The transition legality check lives inside the UPDATE's WHERE — under a
