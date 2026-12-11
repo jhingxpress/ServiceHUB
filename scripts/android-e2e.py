@@ -904,44 +904,56 @@ def main():
             if 'book service' in low or '>book<' in low:
                 reached = True
                 break
-            # tap a provider card if its texts look present
-            if 'top providers' in low or 'see all' in low:
-                # prefer the last "See all" (Top Providers section)
+            # Wrong landing (e.g. a category browse page) — back out until
+            # the dashboard's Top Providers section is visible again.
+            if 'no services found' in low or 'lowest price' in low \
+                    or 'most reviews' in low:
+                for _b in range(3):
+                    sh('adb', 'shell', 'input', 'keyevent', '4',
+                       check=False)
+                    time.sleep(2.5)
+                    ui_dump()
+                    if 'top providers' in UI_XML.lower():
+                        break
+                continue
+            # Require the 'Top Providers' heading, then tap the 'See all'
+            # closest BELOW it — other sections have their own See all and
+            # whichever renders last is not deterministic.
+            if 'top providers' in low:
+                tp_y = node_y('top providers')
                 try:
-                    root = ET.fromstring(UI_XML)
-                    targets = [el for el in root.iter('node')
-                               if (el.get('text') or '').strip().lower()
-                               == 'see all']
-                    if targets:
-                        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
-                                     targets[-1].get('bounds') or '')
-                        if m:
-                            x1, y1, x2, y2 = map(int, m.groups())
-                            tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
-                            note('tapped last "See all" (Top Providers)')
-                            time.sleep(4)
-                            grant_dialogs()
-                            ui_dump()
-                            # ProviderList: first clickable card below header
-                            root = ET.fromstring(UI_XML)
-                            for el in root.iter('node'):
-                                if el.get('clickable') != 'true':
-                                    continue
-                                m2 = re.match(
-                                    r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
-                                    el.get('bounds') or '')
-                                if not m2:
-                                    continue
-                                x1, y1, x2, y2 = map(int, m2.groups())
-                                if y1 > 350 and (y2 - y1) > 80:
-                                    tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
-                                    note(f'tapped first list card at y={y1}')
-                                    time.sleep(5)
-                                    break
-                            reached = True
-                            break
-                except ET.ParseError:
-                    pass
+                    see_alls = [(x, y) for x, y, _n in find_all_nodes(
+                        lambda t, d, c: t.strip().lower() == 'see all')
+                        if y > tp_y]
+                except Exception:
+                    see_alls = []
+                if see_alls:
+                    tap_xy(*min(see_alls, key=lambda p: p[1] - tp_y))
+                    note('tapped See all under Top Providers')
+                    time.sleep(4)
+                    grant_dialogs()
+                    ui_dump()
+                    # ProviderList: first clickable card below header
+                    try:
+                        root = ET.fromstring(UI_XML)
+                        for el in root.iter('node'):
+                            if el.get('clickable') != 'true':
+                                continue
+                            m2 = re.match(
+                                r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                                el.get('bounds') or '')
+                            if not m2:
+                                continue
+                            x1, y1, x2, y2 = map(int, m2.groups())
+                            if y1 > 350 and (y2 - y1) > 80:
+                                tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
+                                note(f'tapped first list card at y={y1}')
+                                time.sleep(5)
+                                break
+                    except ET.ParseError:
+                        pass
+                    reached = True
+                    break
             scroll_down(1)
         time.sleep(4)
         snap('04-storefront')
