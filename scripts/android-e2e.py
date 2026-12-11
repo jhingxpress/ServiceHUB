@@ -342,6 +342,7 @@ def api_create_booking(tok, provider_id):
             f'{base}/v1/rest/bookings',
             data=json.dumps({
                 'provider_id': provider_id, 'address': addr,
+                'location': addr,
                 'notes': 'e2e provider flow', 'client_key': key,
                 'scheduled_date': tomorrow, 'scheduled_time': '10:00',
                 'total_amount': 150,
