@@ -455,7 +455,13 @@ def ensure_chat_room(thread_marker):
         if find_node(lambda t, d, c: thread_marker.lower() in t.lower()):
             tap_node(lambda t, d, c: thread_marker.lower() in t.lower(),
                      'chat thread', 5, refresh=False)
-            time.sleep(3)
+            # The room takes a few seconds (fetch + marker render) — poll
+            # for it rather than one fixed sleep.
+            if ui_wait_pred(lambda t, d, c: 'booking conversation'
+                            in t.lower(), 15):
+                continue
+            note('thread tap did not open the room '
+                 f'(texts={visible_texts(8)})')
             continue
         # Somewhere else entirely — back out and come in via the tab.
         sh('adb', 'shell', 'input', 'keyevent', '4', check=False)
@@ -468,19 +474,55 @@ def ensure_chat_room(thread_marker):
 
 def chat_send(msg):
     """Type into the open ChatRoom input and tap the icon-only send button
-    (the clickable node immediately right of the EditText)."""
+    (the clickable node immediately right of the EditText). The room's
+    input is the LOWEST EditText — a transient dump once yielded a
+    top-of-screen field, so pick by position and log the screen state."""
     def etexts():
         try:
             return [el for el in ET.fromstring(UI_XML).iter('node')
                     if 'EditText' in (el.get('class') or '')]
         except ET.ParseError:
             return []
+
+    def lowest_etext():
+        els = etexts()
+        best, best_y = None, -1
+        for el in els:
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                         el.get('bounds') or '')
+            if m and (int(m.group(2)) + int(m.group(4))) // 2 > best_y:
+                best_y = (int(m.group(2)) + int(m.group(4))) // 2
+                best = el
+        return best, best_y
+
+    def type_into_room(msg_):
+        el, y = lowest_etext()
+        if el is None:
+            note(f'chat input: no EditText (texts={visible_texts(8)})')
+            return False
+        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                     el.get('bounds') or '')
+        note(f'chat input: typing into bounds={el.get("bounds")} '
+             f'(texts={visible_texts(6)})')
+        tap_xy((int(m.group(1)) + int(m.group(3))) // 2,
+               (int(m.group(2)) + int(m.group(4))) // 2)
+        time.sleep(1.0)
+        sh('adb', 'shell', 'input', 'keyevent', '123', check=False)
+        sh('adb', 'shell', 'input', 'keyevent', *(['67'] * 60),
+           check=False)
+        type_text(msg_)
+        time.sleep(0.6)
+        ui_dump()
+        el2, _ = lowest_etext()
+        got = (el2.get('text') or '') if el2 is not None else ''
+        note(f'chat input: got={got!r}')
+        return got == msg_
+
     for _attempt in range(3):
-        if not fill_field_at(etexts, 0, msg, 'chat input'):
-            if not ensure_chat_room('e2e'):
-                return False
+        if not ensure_chat_room('e2e'):
             continue
-        break
+        if type_into_room(msg):
+            break
     else:
         return False
     for _ in range(6):
@@ -495,7 +537,8 @@ def chat_send(msg):
             if 'EditText' in (el.get('class') or ''):
                 m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
                              el.get('bounds') or '')
-                if m:
+                if m and (eb is None
+                          or int(m.group(2)) > eb[1]):
                     eb = tuple(map(int, m.groups()))
         if eb:
             cy = (eb[1] + eb[3]) // 2
