@@ -1436,18 +1436,35 @@ def main():
                     'Requests tab', 15):
         snap('prov-no-requests-tab'); dump_logcat()
         fail('Requests tab not found')
+    # Wait for the list fetch to land BEFORE scrolling — an early scroll
+    # down moves past card #1 and the seeded booking sorts to the top.
+    ui_wait_pred(lambda t, d, c: 'review request' in t.lower()
+                 or 'no booking' in t.lower(), 60)
+    def scroll_up(times=1):
+        for _ in range(times):
+            sh('adb', 'shell', 'input', 'swipe', '540', '700', '540', '1600',
+               '350', check=False)
+            time.sleep(1.0)
     found = False
-    for _ in range(10):
-        ui_dump()
-        if find_node(lambda t, d, c: 'e2e provider rd' in t.lower()):
-            found = True
+    for _attempt in range(3):
+        scroll_up(6)          # guarantee top (pull-refresh may refire fetch)
+        time.sleep(2)
+        for _ in range(12):
+            ui_dump()
+            if find_node(lambda t, d, c: 'e2e provider rd' in t.lower()):
+                found = True
+                break
+            grant_dialogs()
+            scroll_down(1)
+        if found:
             break
-        grant_dialogs()
-        scroll_down(1)
     if not found:
+        bstate, _ = api_booking_state(ptok, bid)
         snap('prov-no-request'); dump_logcat()
         fail('seeded request not in the provider Requests list '
-             f'(booking={bid[:8]})')
+             f'(booking={bid[:8]} api_status='
+             f'{bstate and bstate.get("status")} api_loc='
+             f'{bstate and bstate.get("location")})')
     if not tap_node(lambda t, d, c: 'e2e provider rd' in t.lower(),
                     'e2e request card', 15):
         snap('prov-card-tap'); dump_logcat()
