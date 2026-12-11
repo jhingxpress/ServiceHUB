@@ -496,22 +496,30 @@ def chat_send(msg):
         return best, best_y
 
     def type_into_room(msg_):
-        el, y = lowest_etext()
-        if el is None:
-            note(f'chat input: no EditText (texts={visible_texts(8)})')
-            return False
-        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
-                     el.get('bounds') or '')
-        note(f'chat input: typing into bounds={el.get("bounds")} '
-             f'(texts={visible_texts(6)})')
-        tap_xy((int(m.group(1)) + int(m.group(3))) // 2,
-               (int(m.group(2)) + int(m.group(4))) // 2)
-        time.sleep(1.0)
+        # First tap focuses the field; the KeyboardAvoidingView resize then
+        # remounts it and drops focus (~50ms, per logcat). Settle, re-dump
+        # for fresh bounds, tap AGAIN, then type.
+        for tap_pass in range(2):
+            el, y = lowest_etext()
+            if el is None:
+                note(f'chat input: no EditText (texts={visible_texts(8)})')
+                return False
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                         el.get('bounds') or '')
+            note(f'chat input tap{tap_pass + 1}: bounds={el.get("bounds")} '
+                 f'(texts={visible_texts(6)})')
+            tap_xy((int(m.group(1)) + int(m.group(3))) // 2,
+                   (int(m.group(2)) + int(m.group(4))) // 2)
+            time.sleep(2.5 if tap_pass == 0 else 1.0)
+            ui_dump()
+        el2, _ = lowest_etext()
+        note('chat input: focused=%s before typing'
+             % ((el2.get('focused') or '?') if el2 is not None else 'no-et'))
         sh('adb', 'shell', 'input', 'keyevent', '123', check=False)
         sh('adb', 'shell', 'input', 'keyevent', *(['67'] * 60),
            check=False)
         type_text(msg_)
-        time.sleep(0.6)
+        time.sleep(0.8)
         ui_dump()
         el2, _ = lowest_etext()
         got = (el2.get('text') or '') if el2 is not None else ''
