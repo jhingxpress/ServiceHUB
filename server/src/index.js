@@ -232,33 +232,52 @@ const PROVIDER_TRANSITIONS = {
 };
 const CUSTOMER_TRANSITIONS = { cancelled: ['pending', 'accepted', 'on_the_way', 'arrived'] };
 
-fastify.patch('/v1/bookings/:id/status', { preHandler: fastify.auth }, async (req, reply) => {
-  const target = (req.body || {}).status;
-  const transitions = req.user.role === 'provider' ? PROVIDER_TRANSITIONS
-    : req.user.role === 'customer' ? CUSTOMER_TRANSITIONS : null;
-  if (!transitions || !transitions[target]) return reply.code(400).send({ error: 'unsupported transition' });
-  const b = await loadBookingAuthorized(req.params.id, req.user);
-  if (!b) return reply.code(404).send({ error: 'booking not found' });
-  if (!transitions[target].includes(b.status))
-    return reply.code(409).send({ error: `cannot move ${b.status} -> ${target}` });
-  // Status change + recipient notification in one transaction: rejected
-  // transitions and retries can never emit a misleading or duplicate notice.
-  const recipient = req.user.role === 'provider' ? b.customer_id : b.provider_id;
+// One transition implementation for both PATCH routes. The legality check
+// lives inside the UPDATE's WHERE — the row lock a concurrent winner holds
+// makes the loser re-evaluate status=ANY() against the NEW status, match 0
+// rows, and roll back before its notification insert ever runs. Exactly one
+// request can commit a given transition.
+async function applyBookingTransition(id, target, user) {
+  const transitions = user.role === 'provider' ? PROVIDER_TRANSITIONS
+    : user.role === 'customer' ? CUSTOMER_TRANSITIONS : null;
+  if (!transitions || !transitions[target]) return { code: 400, error: 'unsupported transition' };
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    await client.query('UPDATE bookings SET status=$1, updated_at=now() WHERE id=$2', [target, b.id]);
+    const { rows: [b] } = await client.query(
+      `UPDATE bookings SET status=$1, updated_at=now()
+        WHERE id=$2 AND status = ANY($3::text[])
+          AND ($4='admin' OR customer_id=$5 OR provider_id=$5)
+        RETURNING *`,
+      [target, id, transitions[target], user.role, user.sub]);
+    if (!b) {
+      await client.query('ROLLBACK');
+      // 404 vs 409 without leaking existence: re-check under the same
+      // authorization rule as GET /v1/bookings/:id.
+      const cur = await loadBookingAuthorized(id, user);
+      if (!cur) return { code: 404, error: 'booking not found' };
+      return { code: 409, error: `cannot move ${cur.status} -> ${target}` };
+    }
+    const { rows: [view] } = await client.query(
+      `${BOOKING_SELECT} WHERE b.id=$1`, [b.id]);
+    const recipient = user.role === 'provider' ? b.customer_id : b.provider_id;
     await client.query(
       `INSERT INTO notifications(user_id,booking_id,type,title,body)
        VALUES($1,$2,'booking_status',$3,$4)`,
       [recipient, b.id, `Booking ${target.replace(/_/g, ' ')}`,
-       `${b.service_title || 'Booking'} moved to ${target.replace(/_/g, ' ')}`]);
+       `${view?.service_title || 'Booking'} moved to ${target.replace(/_/g, ' ')}`]);
     await client.query('COMMIT');
+    return { code: 200, booking: b, view };
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally { client.release(); }
-  return { booking: { ...b, status: target } };
+}
+
+fastify.patch('/v1/bookings/:id/status', { preHandler: fastify.auth }, async (req, reply) => {
+  const r = await applyBookingTransition(req.params.id, (req.body || {}).status, req.user);
+  if (r.error) return reply.code(r.code).send({ error: r.error });
+  return { booking: r.view };
 });
 
 // ---------- notifications (recipient-scoped) ----------
@@ -922,32 +941,12 @@ fastify.patch('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply
     return { rows };
   }
   if (table !== 'bookings' || !id) return reply.code(403).send({ error: 'updates not allowed' });
-  const target = patch.status;
-  const transitions = req.user.role === 'provider' ? PROVIDER_TRANSITIONS
-    : req.user.role === 'customer' ? CUSTOMER_TRANSITIONS : null;
-  if (!transitions || !transitions[target]) return reply.code(400).send({ error: 'unsupported transition' });
-  const b = await loadBookingAuthorized(id, req.user);
-  if (!b) return reply.code(404).send({ error: 'booking not found' });
-  if (!transitions[target].includes(b.status)) return reply.code(409).send({ error: `cannot move ${b.status} -> ${target}` });
-  // Status change + recipient notification in one transaction — same rules
-  // as PATCH /v1/bookings/:id/status.
-  const recipient = req.user.role === 'provider' ? b.customer_id : b.provider_id;
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const { rows: [r] } = await client.query(
-      'UPDATE bookings SET status=$1, updated_at=now() WHERE id=$2 RETURNING *', [target, b.id]);
-    await client.query(
-      `INSERT INTO notifications(user_id,booking_id,type,title,body)
-       VALUES($1,$2,'booking_status',$3,$4)`,
-      [recipient, b.id, `Booking ${target.replace(/_/g, ' ')}`,
-       `${b.service_title || 'Booking'} moved to ${target.replace(/_/g, ' ')}`]);
-    await client.query('COMMIT');
-    return { rows: [r] };
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw e;
-  } finally { client.release(); }
+  // Same atomic transition machine as PATCH /v1/bookings/:id/status — the
+  // conditional UPDATE serializes racers; only the winner's notification
+  // commits.
+  const tr = await applyBookingTransition(id, patch.status, req.user);
+  if (tr.error) return reply.code(tr.code).send({ error: tr.error });
+  return { rows: [tr.booking] };
 });
 
 // Deletes: saved_locations own rows only (SavedLocationsScreen.delete()).

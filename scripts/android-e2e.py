@@ -1532,6 +1532,61 @@ def main():
     else:
         note('PROVIDER_VERIFY ok (customer sees completed + notification)')
 
+    STAGE = 'CUSTOMER_VERIFY'
+    # Sign back in as the customer and find the completed booking through
+    # the original My Bookings screen — filter chip Completed, then the
+    # detail must show the seeded location and a COMPLETED banner.
+    sh('adb', 'shell', 'pm', 'clear', PKG)
+    time.sleep(3)
+    for perm in ['android.permission.ACCESS_FINE_LOCATION',
+                 'android.permission.ACCESS_COARSE_LOCATION',
+                 'android.permission.POST_NOTIFICATIONS']:
+        sh('adb', 'shell', 'pm', 'grant', PKG, perm, check=False)
+    sh('adb', 'shell', 'am', 'start', '-n', f'{PKG}/.MainActivity',
+       check=False)
+    if not ui_wait_pred(lambda t, d, c: 'EditText' in c
+                        or 'welcome back' in t.lower(), 240):
+        snap('cust-relaunch'); dump_logcat()
+        fail('login screen did not appear for customer verify')
+    do_signin()
+    wait_dashboard()
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'bookings',
+                    'Bookings tab', 15):
+        snap('cust-no-bookings'); dump_logcat()
+        fail('Bookings tab not found on customer dashboard')
+    if not ui_wait_pred(lambda t, d, c: 'my bookings' in t.lower()
+                        or 'completed' in t.lower(), 30):
+        snap('cust-no-history'); dump_logcat()
+        fail('My Bookings screen did not load')
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'completed',
+                    'Completed filter', 15):
+        note('Completed filter chip not found — scanning unfiltered list')
+    scroll_up(6)
+    time.sleep(2)
+    found = False
+    for _ in range(12):
+        ui_dump()
+        if find_node(lambda t, d, c: 'dec' in t.lower() and '12' in t):
+            found = True
+            break
+        grant_dialogs()
+        scroll_down(1)
+    if not found:
+        snap('cust-no-card'); dump_logcat()
+        fail('completed booking card not in the customer My Bookings list '
+             f'(booking={bid[:8]})')
+    if not tap_node(lambda t, d, c: 'dec' in t.lower() and '12' in t,
+                    'completed booking card', 15):
+        snap('cust-card-tap'); dump_logcat()
+        fail('could not tap the completed booking card')
+    if not ui_wait_pred(
+            lambda t, d, c: 'completed' in t.lower()
+            and 'e2e provider rd' in t.lower(), 60):
+        snap('cust-detail'); dump_logcat()
+        fail('booking detail did not show COMPLETED + the seeded location')
+    snap('14-customer-completed')
+    note('CUSTOMER_VERIFY ok (customer UI shows COMPLETED + location)')
+
     dump_logcat()
     sh('adb', 'shell', 'am', 'force-stop', PKG, check=False)
     note('E2E complete: signin + saved-locations CRUD + restart + '

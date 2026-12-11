@@ -236,6 +236,69 @@ NB2ID=$(echo "$NB2" | J "['booking']['id']")
 ck "pending booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$NB2ID/messages -H "Authorization: Bearer $AT1")" 403
 ck "rejected booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/bookings/$BID2/messages -H "Authorization: Bearer $AT1")" 403
 
+P "booking-status race"
+# The transition legality check lives inside the UPDATE's WHERE — under a
+# row lock, exactly one racer commits; the loser re-evaluates against the
+# new status, gets 409, and never writes its notification.
+race_pending() {
+  curl -s -X POST $B/v1/rest/bookings -H "Authorization: Bearer $AT1" \
+    -H 'content-type: application/json' \
+    -d "{\"provider_id\":\"$PROV\",\"location\":\"race $1\",\"client_key\":\"race-$1-$RANDOM$RANDOM\"}" \
+    | J "['rows'][0]['id']"
+}
+cust_nstat() {
+  curl -s $B/v1/rest/notifications -H "Authorization: Bearer $AT1" | python3 -c \
+    "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['rows'] if n.get('booking_id')=='$1' and n.get('type')=='booking_status'))"
+}
+# Same-route race: Accept vs Reject on /v1/bookings/:id/status.
+R1=$(race_pending sameroute)
+curl -s -o "$IDEM_DIR/r1a.json" -w '%{http_code}' -X PATCH $B/v1/bookings/$R1/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"accepted"}' > "$IDEM_DIR/r1a.code" &
+curl -s -o "$IDEM_DIR/r1b.json" -w '%{http_code}' -X PATCH $B/v1/bookings/$R1/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"rejected"}' > "$IDEM_DIR/r1b.code" &
+wait
+R1A=$(cat "$IDEM_DIR/r1a.code"); R1B=$(cat "$IDEM_DIR/r1b.code")
+ck "endpoint race: exactly one 200" "$([ "$R1A" = 200 ] || [ "$R1B" = 200 ] && echo yes)" yes
+ck "endpoint race: loser 409" "$([ "$R1A" = 409 ] || [ "$R1B" = 409 ] && echo yes)" yes
+R1F=$(curl -s $B/v1/bookings/$R1 -H "Authorization: Bearer $AT1" | J "['booking']['status']")
+ck "endpoint race: winner status committed" "$([ "$R1F" = accepted ] || [ "$R1F" = rejected ] && echo yes)" yes
+ck "endpoint race: exactly one status notification" "$(cust_nstat "$R1")" 1
+# Same pair on the REST PATCH route the original app calls.
+R2=$(race_pending restpatch)
+curl -s -o "$IDEM_DIR/r2a.json" -w '%{http_code}' -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d "{\"id\":\"$R2\",\"patch\":{\"status\":\"accepted\"}}" > "$IDEM_DIR/r2a.code" &
+curl -s -o "$IDEM_DIR/r2b.json" -w '%{http_code}' -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d "{\"id\":\"$R2\",\"patch\":{\"status\":\"rejected\"}}" > "$IDEM_DIR/r2b.code" &
+wait
+R2A=$(cat "$IDEM_DIR/r2a.code"); R2B=$(cat "$IDEM_DIR/r2b.code")
+ck "rest race: exactly one 200" "$([ "$R2A" = 200 ] || [ "$R2B" = 200 ] && echo yes)" yes
+ck "rest race: loser 409" "$([ "$R2A" = 409 ] || [ "$R2B" = 409 ] && echo yes)" yes
+R2F=$(curl -s $B/v1/bookings/$R2 -H "Authorization: Bearer $AT1" | J "['booking']['status']")
+ck "rest race: winner status committed" "$([ "$R2F" = accepted ] || [ "$R2F" = rejected ] && echo yes)" yes
+ck "rest race: exactly one status notification" "$(cust_nstat "$R2")" 1
+# Cross-route race: the two paths share one transition machine.
+R3=$(race_pending crossroute)
+curl -s -o "$IDEM_DIR/r3a.json" -w '%{http_code}' -X PATCH $B/v1/bookings/$R3/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"accepted"}' > "$IDEM_DIR/r3a.code" &
+curl -s -o "$IDEM_DIR/r3b.json" -w '%{http_code}' -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d "{\"id\":\"$R3\",\"patch\":{\"status\":\"rejected\"}}" > "$IDEM_DIR/r3b.code" &
+wait
+R3A=$(cat "$IDEM_DIR/r3a.code"); R3B=$(cat "$IDEM_DIR/r3b.code")
+ck "cross-route race: exactly one 200" "$([ "$R3A" = 200 ] || [ "$R3B" = 200 ] && echo yes)" yes
+ck "cross-route race: loser 409" "$([ "$R3A" = 409 ] || [ "$R3B" = 409 ] && echo yes)" yes
+R3F=$(curl -s $B/v1/bookings/$R3 -H "Authorization: Bearer $AT1" | J "['booking']['status']")
+ck "cross-route race: winner status committed" "$([ "$R3F" = accepted ] || [ "$R3F" = rejected ] && echo yes)" yes
+ck "cross-route race: exactly one status notification" "$(cust_nstat "$R3")" 1
+# Concurrent duplicate Accept: at most one commits.
+R4=$(race_pending dupaccept)
+curl -s -o "$IDEM_DIR/r4a.json" -w '%{http_code}' -X PATCH $B/v1/bookings/$R4/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"accepted"}' > "$IDEM_DIR/r4a.code" &
+curl -s -o "$IDEM_DIR/r4b.json" -w '%{http_code}' -X PATCH $B/v1/bookings/$R4/status -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d '{"status":"accepted"}' > "$IDEM_DIR/r4b.code" &
+wait
+R4A=$(cat "$IDEM_DIR/r4a.code"); R4B=$(cat "$IDEM_DIR/r4b.code")
+ck "dup accept race: exactly one 200" "$([ "$R4A" = 200 ] || [ "$R4B" = 200 ] && echo yes)" yes
+ck "dup accept race: second accept 409" "$([ "$R4A" = 409 ] || [ "$R4B" = 409 ] && echo yes)" yes
+ck "dup accept race: status accepted" "$(curl -s $B/v1/bookings/$R4 -H "Authorization: Bearer $AT1" | J "['booking']['status']")" accepted
+ck "dup accept race: exactly one status notification" "$(cust_nstat "$R4")" 1
+# Sequential replay on the REST route also 409s without a second notice.
+R5=$(race_pending replay)
+curl -s -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d "{\"id\":\"$R5\",\"patch\":{\"status\":\"accepted\"}}" > /dev/null
+ck "rest replay accept -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH $B/v1/rest/bookings -H "Authorization: Bearer $AT2" -H 'content-type: application/json' -d "{\"id\":\"$R5\",\"patch\":{\"status\":\"accepted\"}}")" 409
+ck "rest replay: one status notification" "$(cust_nstat "$R5")" 1
+
 P "saved_locations write-path"
 ME1=$(curl -s $B/v1/me -H "Authorization: Bearer $AT1" | J "['user']['id']")
 BOGUS="00000000-0000-0000-0000-0000000000aa"
