@@ -194,8 +194,10 @@ export default function ChatRoomScreen() {
   }, [bookingId, fetchMessages, markAsRead]);
 
   // Web (API facade) has no realtime channel — poll while the room is open.
-  // Probe the newest row cheaply and only refetch when something changed,
-  // mirroring what the postgres_changes handlers do on native.
+  // Detect ANY unknown row, not just a new tail: a message committed with
+  // an earlier created_at than the newest local row (e.g. written while our
+  // own send's response was still in flight) must still surface — the
+  // postgres_changes INSERT event would have delivered it on native.
   const messagesRef = useRef<Message[]>([]);
   useEffect(() => { messagesRef.current = messages; }, [messages]);
   useEffect(() => {
@@ -204,14 +206,12 @@ export default function ChatRoomScreen() {
       const { data } = await supabase
         .from('messages')
         .select('id, sender_id')
-        .eq('booking_id', bookingId)
-        .order('created_at', { ascending: false })
-        .limit(1);
-      const newest = (data ?? [])[0] as Message | undefined;
-      const lastLocal = messagesRef.current[messagesRef.current.length - 1];
-      if (newest && newest.id !== lastLocal?.id) {
+        .eq('booking_id', bookingId);
+      const known = new Set(messagesRef.current.map((m) => m.id));
+      const fresh = ((data ?? []) as Message[]).filter((r) => !known.has(r.id));
+      if (fresh.length) {
         await fetchMessages();
-        if (newest.sender_id !== user.id) markAsRead();
+        if (fresh.some((r) => r.sender_id !== user.id)) markAsRead();
       }
     }, 4000);
     return () => clearInterval(t);
