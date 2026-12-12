@@ -2184,10 +2184,20 @@ def main():
         snap('chat-img-nobubble'); dump_logcat()
         fail('image bubble never rendered in the room')
     # API verify: one image message whose URL is a /v1/photos capability
-    # ref (never a hosted-Supabase storage URL).
+    # ref (never a hosted-Supabase storage URL). Poll — the bubble is
+    # optimistic and renders while upload+insert is still in flight.
     _tok, _ = api_session()
-    msgs = api_messages(_tok, bid)
-    img_msgs = [m for m in msgs if m.get('message_type') == 'image']
+    img_msgs = []
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        try:
+            img_msgs = [m for m in api_messages(_tok, bid)
+                        if m.get('message_type') == 'image']
+        except Exception:
+            img_msgs = []
+        if img_msgs:
+            break
+        time.sleep(3)
     if not img_msgs:
         snap('chat-img-norow'); dump_logcat()
         fail('no image message row committed')
