@@ -795,7 +795,7 @@ def pick_gallery_photo(timeout_s=90):
             # Gallery thumbs are ~square cells in the grid — skip tiny
             # icons and edge strips.
             if x2 - x1 >= 100 and y2 - y1 >= 100:
-                cells.append((x1 + x2) // 2, (y1 + y2) // 2)
+                cells.append(((x1 + x2) // 2, (y1 + y2) // 2))
         if cells:
             tap_xy(cells[0][0], cells[0][1])
             note(f'picked gallery thumb at {cells[0]}')
