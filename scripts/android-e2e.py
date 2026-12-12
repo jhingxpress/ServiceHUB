@@ -1456,14 +1456,18 @@ def main():
             if 'top providers' in low:
                 tp_y = node_y('top providers')
                 try:
+                    # The section's own See all sits on the heading's ROW —
+                    # picking "closest below" can cross into the Categories
+                    # section and land on a category browse page instead of
+                    # ProviderList.
                     see_alls = [(x, y) for x, y, _n in find_all_nodes(
                         lambda t, d, c: t.strip().lower() == 'see all')
-                        if y > tp_y]
+                        if tp_y >= 0 and abs(y - tp_y) < 80]
                 except Exception:
                     see_alls = []
                 if see_alls:
-                    tap_xy(*min(see_alls, key=lambda p: p[1] - tp_y))
-                    note('tapped See all under Top Providers')
+                    tap_xy(*min(see_alls, key=lambda p: abs(p[1] - tp_y)))
+                    note('tapped See all on the Top Providers row')
                     time.sleep(4)
                     grant_dialogs()
                     ui_dump()
