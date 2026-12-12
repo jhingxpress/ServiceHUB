@@ -617,8 +617,9 @@ def count_imageviews():
 
 def tap_attach_button():
     """The paperclip/camera icon left of the room input — icon-only like
-    the send button, so tap the clickable node left of the lowest
-    EditText."""
+    the send button. Primary: tap the glyph node sitting left of the
+    lowest EditText, resolved through click_target to its enclosing
+    TouchableOpacity. Fallback: smallest clickable left of the input."""
     ui_dump()
     try:
         root = ET.fromstring(UI_XML)
@@ -634,6 +635,26 @@ def tap_attach_button():
     if not eb:
         return False
     cy = (eb[1] + eb[3]) // 2
+    # Glyph node left of the input — the attach icon renders as a text
+    # glyph; tapping its center reaches the wrapping TouchableOpacity.
+    cand = None
+    for el in root.iter('node'):
+        if not (el.get('text') or '').strip():
+            continue
+        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                     el.get('bounds') or '')
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        cx, cyy = (x1 + x2) // 2, (y1 + y2) // 2
+        if x2 <= eb[0] and abs(cyy - cy) <= 80:
+            if cand is None or x2 > cand[0]:
+                cand = (x2, cx, cyy, el.get('text'))
+    if cand:
+        hit = click_target(cand[1], cand[2])
+        tap_xy(hit[0], hit[1])
+        note(f'tapped attach glyph {cand[3]!r} at {hit[0]},{hit[1]}')
+        return True
     best = None
     for el in root.iter('node'):
         if el.get('clickable') != 'true':
