@@ -1815,10 +1815,17 @@ def main():
     if not ui_wait_pred(lambda t, d, c: 'e2e p2c seed' in t.lower(), 60):
         snap('chat-no-thread'); dump_logcat()
         fail('seeded thread not in customer Messages list')
-    if not ensure_chat_room('e2e p2c seed'):
-        snap('chat-no-room'); dump_logcat()
-        fail('ChatRoom did not open / stay open')
-    if not ui_wait_pred(lambda t, d, c: 'e2e p2c seed' in t.lower(), 30):
+    # The room can open before its fetch lands, and the emulator can stall
+    # the render past a flat timeout — keep re-ensuring the room between
+    # short waits instead of trusting one window.
+    seed_shown = False
+    for _ in range(6):
+        if not ensure_chat_room('e2e p2c seed'):
+            break
+        if ui_wait_pred(lambda t, d, c: 'e2e p2c seed' in t.lower(), 15):
+            seed_shown = True
+            break
+    if not seed_shown:
         snap('chat-no-seed'); dump_logcat()
         fail('seed message not rendered in the open room')
     note('CHAT_CUST_OPEN ok (thread opened via Messages tab)')
