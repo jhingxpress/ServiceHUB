@@ -76,7 +76,7 @@ Legend: ✅ works on VPS · ⚠️ degraded/stubbed · ❌ broken on web · 🚫
 | Supabase Postgres + RLS | every screen's queries | `/v1/rest/:table` with server-side row scoping | ✅ for whitelisted tables; admin/moderation/KYC tables pending |
 | Supabase Realtime (`postgres_changes`) | live badges, chat updates, inbox refresh, moderation kick-out | stub → planned SSE/WebSocket gateway; ChatRoom polls as interim | ⚠️ **product decision** (build realtime service) |
 | Supabase Storage `booking-photos` | BookingScreen attachments | `/v1/uploads` + `?k=` capability URLs | ✅ done |
-| Supabase Storage `chat-media` | chat image messages | same upload path; signed-URL emulation partial | ⚠️ same-session uploads only |
+| Supabase Storage `chat-media` | chat image messages | `/v1/uploads` + `?k=` capability URLs; the message insert claims the photo onto the booking so bearer access is limited to the conversation's participants | ✅ done |
 | Supabase Storage `kyc`, `provider-documents`, `service-images`, avatars/covers | KYC upload, provider docs, service images, profile photos | same `/v1/uploads` + tables need provisioning | ⚠️ upload works, metadata tables pending |
 | Edge fn `verify-recaptcha` + reCAPTCHA v3 WebView | login/signup bot protection | none (security service fails open) | ❌ **product decision** |
 | Edge fns `create-*-checkout` (tips, platform fee, featured) + Stripe | tip collection, platform-fee payment, featured listing purchase | none — needs payment-gateway decision (Stripe vs local) | ❌ **product decision** |

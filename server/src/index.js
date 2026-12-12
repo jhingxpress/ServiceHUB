@@ -790,6 +790,23 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
           return reply.code(409).send({ error: 'client_key reused with different content' });
         return reply.code(200).send({ rows: [existing] });
       }
+      // A /v1/photos capability URL in image_url claims the photo onto this
+      // booking — same rule as photo_urls on booking create — so bearer
+      // access is limited to the conversation's participants (the ?k=
+      // capability keeps <img> tags working either way). Someone else's or
+      // an elsewhere-bound photo rolls the whole send back.
+      const imgRef = typeof imageUrl === 'string'
+        ? imageUrl.match(/\/v1\/photos\/([0-9a-f-]{36})/i) : null;
+      if (imgRef) {
+        const { rowCount: claimed } = await client.query(
+          `UPDATE booking_photos SET booking_id=$1
+            WHERE id=$2 AND uploaded_by=$3 AND (booking_id IS NULL OR booking_id=$1)`,
+          [b.id, imgRef[1], req.user.sub]);
+        if (!claimed) {
+          await client.query('ROLLBACK');
+          return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
+        }
+      }
       await client.query(
         `INSERT INTO notifications(user_id,booking_id,type,title,body)
          VALUES($1,$2,'chat_message',$3,$4)`,

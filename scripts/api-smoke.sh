@@ -270,6 +270,42 @@ ck "REST msg race: exactly one 201" "$(for i in 1 2 3 4; do cat "$IDEM_DIR/m$i.c
 ck "REST msg race: one message row" "$(curl -s $B/v1/bookings/$RBID/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for m in d['messages'] if m.get('content')=='rest mck race'))")" 1
 ck "REST msg race: one notification" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n.get('type')=='chat_message' and 'rest mck race' in (n.get('body') or '')))")" 1
 
+# Chat photo attachments — the VPS path the app now uses: upload unlinked
+# via /v1/uploads (capability URL), send a REST image message carrying
+# /v1/photos/<id>, which claims the photo onto the booking in the same
+# transaction so bearer access is limited to its two participants.
+CKP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png")
+CPID=$(echo "$CKP" | J "['photo']['id']"); CKEY=$(echo "$CKP" | J "['photo']['access_key']")
+ck "chat photo upload -> id" "$([ -n "$CPID" ] && [ "$CPID" != None ] && echo yes)" yes
+ck "unlinked chat photo denied to other party -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$CPID -H "Authorization: Bearer $AT2")" 404
+IMCK="smoke-imck-$RANDOM"
+IM_BODY="{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$CPID?k=$CKEY\",\"client_key\":\"$IMCK\"}"
+IM=$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IM_BODY")
+IMID=$(echo "$IM" | J "['rows'][0]['id']")
+ck "image message insert -> id" "$([ -n "$IMID" ] && [ "$IMID" != None ] && echo yes)" yes
+ck "attachment claimed: provider fetches photo" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$CPID -H "Authorization: Bearer $AT2")" 200
+ck "attachment claimed: stranger -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$CPID -H "Authorization: Bearer $AT3")" 404
+ck "capability URL still works (no auth)" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/photos/$CPID?k=$CKEY")" 200
+IM_REPLAY=$(curl -s -w '\n%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IM_BODY")
+ck "image msg replay same id" "$(echo "$IM_REPLAY" | head -1 | J "['rows'][0]['id']")" "$IMID"
+ck "image msg replay is 200" "$(echo "$IM_REPLAY" | tail -1)" 200
+ck "image replay did not re-notify" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n.get('type')=='chat_message' and (n.get('body') or '')=='photo'))")" 1
+# Same key + a DIFFERENT attachment must conflict (not silently swap).
+printf 'y\x89PNG\r\n\x1a\notherpng' > "$IDEM_DIR/s2.png"
+OP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s2.png")
+OPID=$(echo "$OP" | J "['photo']['id']"); OPKEY=$(echo "$OP" | J "['photo']['access_key']")
+ck "image same key diff attachment -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$OPID?k=$OPKEY\",\"client_key\":\"$IMCK\"}")" 409
+ck "deliberate 2nd send same photo -> new row" "$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$CPID?k=$CKEY\",\"client_key\":\"$IMCK-b\"}" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['rows'][0]['id'] != '$IMID')")" True
+# Someone else's photo cannot be attached: uploader mismatch rolls back
+# the whole send (no message row, no notification).
+FKP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT3" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png")
+FPID=$(echo "$FKP" | J "['photo']['id']"); FKEY=$(echo "$FKP" | J "['photo']['access_key']")
+ck "foreign attachment -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$FPID?k=$FKEY\",\"client_key\":\"$IMCK-f\"}")" 403
+ck "foreign photo stays unlinked" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$FPID -H "Authorization: Bearer $AT1")" 404
+ck "no phantom image message" "$(curl -s $B/v1/bookings/$RBID/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for m in d['messages'] if m.get('client_key')=='$IMCK-f'))")" 0
+# An attachment bound to this booking can't be re-bound to another one.
+ck "claimed photo on other booking -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$BID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$CPID?k=$CKEY\",\"client_key\":\"$IMCK-x\"}")" 403
+
 P "booking-status race"
 # The transition legality check lives inside the UPDATE's WHERE — under a
 # row lock, exactly one racer commits; the loser re-evaluates against the

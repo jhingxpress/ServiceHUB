@@ -66,7 +66,7 @@ export default function ChatRoomScreen() {
   // row instead of duplicating; cleared on success so a deliberate repeat
   // of the same text/image is a new message. Edited payloads re-mint.
   const textSendRef = useRef<{ key: string; sig: string } | null>(null);
-  const imageSendRef = useRef<{ key: string; sig: string } | null>(null);
+  const imageSendRef = useRef<{ key: string; sig: string; url: string | null } | null>(null);
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [text, setText] = useState('');
@@ -374,16 +374,44 @@ export default function ChatRoomScreen() {
         ? rawExt
         : 'jpg';
       const mimeType = `image/${fileExt === 'jpg' ? 'jpeg' : fileExt}`;
-      const fileName = `${Date.now()}.${fileExt}`;
-      const filePath = `${bookingId}/${fileName}`;
 
-      console.log('[ChatUpload] filePath:', filePath, 'mimeType:', mimeType);
-      const publicUrl = await uploadImageToStorage(
-        'chat-media',
-        filePath,
-        uri,
-        mimeType
-      );
+      let publicUrl: string;
+      let clientKey: string | null = null;
+      if (isApiBackend) {
+        // One idempotency key + one attachment per intentional send. The
+        // uploaded capability URL is kept on the attempt ref, so a retry
+        // after a lost response replays byte-identical instead of
+        // re-uploading or conflicting on a fresh URL.
+        const sig = JSON.stringify({ i: uri });
+        if (imageSendRef.current?.sig !== sig)
+          imageSendRef.current = { key: newClientKey(), sig, url: null };
+        const att = imageSendRef.current!;
+        clientKey = att.key;
+        if (!att.url) {
+          const filePath = `${bookingId}/${att.key}.${fileExt}`;
+          console.log('[ChatUpload] filePath:', filePath, 'mimeType:', mimeType);
+          const blob = await (await fetch(uri)).blob();
+          const { error: upErr } = await supabase.storage
+            .from('chat-media')
+            .upload(filePath, blob, { contentType: mimeType });
+          if (upErr) throw new Error(upErr.message);
+          att.url = supabase.storage
+            .from('chat-media')
+            .getPublicUrl(filePath).data.publicUrl;
+          if (!att.url) throw new Error('upload returned no URL');
+        }
+        publicUrl = att.url;
+      } else {
+        // Legacy hosted-Supabase build — direct storage upload, unchanged.
+        const fileName = `${Date.now()}.${fileExt}`;
+        const filePath = `${bookingId}/${fileName}`;
+        publicUrl = await uploadImageToStorage(
+          'chat-media',
+          filePath,
+          uri,
+          mimeType
+        );
+      }
       console.log('[ChatUpload] publicUrl returned:', publicUrl);
 
       const imagePayload: Record<string, unknown> = {
@@ -394,14 +422,7 @@ export default function ChatRoomScreen() {
         image_url: publicUrl,
         message_type: 'image',
       };
-      if (isApiBackend) {
-        // Key bound to the picked asset — re-picking the same image after a
-        // failed send is a retry, a deliberate new pick is a new message.
-        const sig = JSON.stringify({ i: uri });
-        if (imageSendRef.current?.sig !== sig)
-          imageSendRef.current = { key: newClientKey(), sig };
-        imagePayload.client_key = imageSendRef.current!.key;
-      }
+      if (clientKey) imagePayload.client_key = clientKey;
       const { data: insertData, error: insertError } = await supabase
         .from('messages')
         .insert(imagePayload)

@@ -584,6 +584,179 @@ def chat_send(msg):
     return False
 
 
+import zlib as _zlib
+import struct as _struct
+
+
+def write_test_png(path):
+    """Tiny valid PNG (solid red square) for the synthetic gallery image."""
+    def chunk(tag, data):
+        c = tag + data
+        return _struct.pack('>I', len(data)) + c \
+            + _struct.pack('>I', _zlib.crc32(c) & 0xffffffff)
+    w = h = 8
+    raw = b''.join(b'\x00' + bytes([200, 40, 40]) * w for _ in range(h))
+    png = (b'\x89PNG\r\n\x1a\n'
+           + chunk(b'IHDR', _struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+           + chunk(b'IDAT', _zlib.compress(raw))
+           + chunk(b'IEND', b''))
+    with open(path, 'wb') as f:
+        f.write(png)
+
+
+def count_imageviews():
+    """ImageView node count — a photo bubble is the only <Image> in the
+    room (avatars are initials), so this detects image messages."""
+    try:
+        root = ET.fromstring(UI_XML)
+    except ET.ParseError:
+        return -1
+    return sum(1 for el in root.iter('node')
+               if 'ImageView' in (el.get('class') or ''))
+
+
+def tap_attach_button():
+    """The paperclip/camera icon left of the room input — icon-only like
+    the send button, so tap the clickable node left of the lowest
+    EditText."""
+    ui_dump()
+    try:
+        root = ET.fromstring(UI_XML)
+    except ET.ParseError:
+        return False
+    eb = None
+    for el in root.iter('node'):
+        if 'EditText' in (el.get('class') or ''):
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                         el.get('bounds') or '')
+            if m and (eb is None or int(m.group(2)) > eb[1]):
+                eb = tuple(map(int, m.groups()))
+    if not eb:
+        return False
+    cy = (eb[1] + eb[3]) // 2
+    best = None
+    for el in root.iter('node'):
+        if el.get('clickable') != 'true':
+            continue
+        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                     el.get('bounds') or '')
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        if x2 <= eb[0] + 30 and y1 <= cy <= y2:
+            area = (x2 - x1) * (y2 - y1)
+            if best is None or area < best[0]:
+                best = (area, (x1 + x2) // 2, (y1 + y2) // 2)
+    if best:
+        tap_xy(best[1], best[2])
+        note(f'tapped attach at {best[1]},{best[2]}')
+        return True
+    return False
+
+
+def pick_gallery_photo(timeout_s=90):
+    """Drive the 'Send Photo' flow: attach icon -> Alert 'Gallery' ->
+    Android photo picker -> first thumbnail -> uCrop confirm. Returns
+    True once the picker/cropper sequence is done (upload continues in
+    the app afterwards)."""
+    if not tap_attach_button():
+        note('attach: no clickable left of input')
+        return False
+    if not ui_wait_pred(lambda t, d, c: 'gallery' in t.lower()
+                        or 'camera' in t.lower(), 15):
+        snap('attach-no-alert'); dump_logcat()
+        fail('Send Photo alert did not appear')
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'gallery',
+                    'Gallery option', 15):
+        snap('attach-no-gallery'); dump_logcat()
+        fail('Gallery option not tappable')
+    grant_dialogs()
+    time.sleep(2)
+    grant_dialogs()
+    # Media picker: thumbnails are ImageView nodes (clickable) regardless
+    # of which picker activity the device resolves to. Poll until the
+    # pushed image shows up.
+    deadline = time.time() + timeout_s
+    picked = False
+    while time.time() < deadline and not picked:
+        ui_dump()
+        try:
+            root = ET.fromstring(UI_XML)
+        except ET.ParseError:
+            time.sleep(2)
+            continue
+        cells = []
+        for el in root.iter('node'):
+            cls = el.get('class') or ''
+            if 'ImageView' not in cls:
+                continue
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                         el.get('bounds') or '')
+            if not m:
+                continue
+            x1, y1, x2, y2 = map(int, m.groups())
+            # Gallery thumbs are ~square cells in the grid — skip tiny
+            # icons and edge strips.
+            if x2 - x1 >= 100 and y2 - y1 >= 100:
+                cells.append((x1 + x2) // 2, (y1 + y2) // 2)
+        if cells:
+            tap_xy(cells[0][0], cells[0][1])
+            note(f'picked gallery thumb at {cells[0]}')
+            picked = True
+            break
+        texts = visible_texts(12)
+        note(f'gallery waiting (texts={texts})')
+        time.sleep(3)
+    if not picked:
+        snap('gallery-empty'); dump_logcat()
+        fail('photo picker showed no thumbnails')
+    # allowsEditing -> uCrop editor. Confirm buttons vary by version:
+    # 'Crop' text, a check glyph, or 'Done'. Try text hits, else the
+    # top-right icon.
+    time.sleep(2)
+    grant_dialogs()
+    for label in ('crop', 'done', 'ok'):
+        if tap_node(lambda t, d, c: t.strip().lower() == label
+                    and c == 'true', label, 4, quiet=True):
+            note(f'crop confirmed via "{label}"')
+            return True
+    ui_dump()
+    try:
+        root = ET.fromstring(UI_XML)
+        # rightmost clickable in the top bar
+        cand = None
+        for el in root.iter('node'):
+            if el.get('clickable') != 'true':
+                continue
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                         el.get('bounds') or '')
+            if not m:
+                continue
+            x1, y1, x2, y2 = map(int, m.groups())
+            if y2 < 300 and (cand is None or x1 > cand[0]):
+                cand = (x1, (x1 + x2) // 2, (y1 + y2) // 2)
+        if cand:
+            tap_xy(cand[1], cand[2])
+            note(f'crop confirmed via top-right {cand[1]},{cand[2]}')
+            return True
+    except ET.ParseError:
+        pass
+    note('crop confirm not found — screen texts=%s' % visible_texts(10))
+    return True   # may have already accepted; the bubble check decides
+
+
+def assert_no_hosted():
+    """Zero hosted-Supabase calls anywhere in the run so far."""
+    try:
+        out = sh('adb', 'logcat', '-d', timeout=60, check=False)
+        hits = [l for l in out.splitlines() if 'supabase.co' in l]
+    except Exception:
+        hits = []
+    if hits:
+        snap('hosted-calls'); dump_logcat()
+        fail(f'{len(hits)} hosted Supabase calls in logcat')
+
+
 def saved_locs_api_state(tok):
     """Diagnostic: read saved_locations via REST for failure payloads."""
     base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
@@ -1874,6 +2047,57 @@ def main():
         fail('open room did not surface the injected message (poll broken)')
     note('CHAT_RECV ok (poll delivered message with room open)')
 
+    STAGE = 'CHAT_IMAGE'
+    # Customer sends a picked photo through the original UI: attach icon ->
+    # 'Send Photo' alert -> Gallery -> photo picker -> uCrop. A synthetic
+    # PNG is pushed into the gallery first (media scan registers it).
+    png_local = '/tmp/e2e-chat.png'
+    write_test_png(png_local)
+    sh('adb', 'push', png_local, '/sdcard/Pictures/e2e-chat.png')
+    sh('adb', 'shell', 'am', 'broadcast', '-a',
+       'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d',
+       'file:///sdcard/Pictures/e2e-chat.png', check=False)
+    time.sleep(3)
+    if not ensure_chat_room('e2e'):
+        snap('chat-img-room'); dump_logcat()
+        fail('room not open before image attach')
+    img_before = count_imageviews()
+    note(f'image bubble baseline: {img_before} ImageViews')
+    pick_gallery_photo()
+    # The optimistic bubble renders immediately (local uri); the committed
+    # row swaps its image_url to the VPS capability URL once upload+send
+    # lands. Verify both the bubble and the server-side row.
+    img_shown = False
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        ui_dump()
+        n = count_imageviews()
+        if n > max(img_before, 0) and find_node(
+                lambda t, d, c: 'booking conversation' in t.lower()):
+            img_shown = True
+            break
+        if not ensure_chat_room('e2e'):
+            time.sleep(2)
+        time.sleep(4)
+    if not img_shown:
+        snap('chat-img-nobubble'); dump_logcat()
+        fail('image bubble never rendered in the room')
+    # API verify: one image message whose URL is a /v1/photos capability
+    # ref (never a hosted-Supabase storage URL).
+    _tok, _ = api_session()
+    msgs = api_messages(_tok, bid)
+    img_msgs = [m for m in msgs if m.get('message_type') == 'image']
+    if not img_msgs:
+        snap('chat-img-norow'); dump_logcat()
+        fail('no image message row committed')
+    if not all('/v1/photos/' in (m.get('image_url') or '')
+               for m in img_msgs):
+        snap('chat-img-badurl'); dump_logcat()
+        fail(f'image_url not a VPS capability ref: '
+             f'{[m.get("image_url") for m in img_msgs]}')
+    assert_no_hosted()
+    note('CHAT_IMAGE ok (picked + sent via UI; VPS capability URL)')
+
     STAGE = 'CHAT_HISTORY'
     sh('adb', 'shell', 'input', 'keyevent', '4', check=False)  # room -> list
     time.sleep(2)
@@ -1888,7 +2112,23 @@ def main():
             lambda t, d, c: c2p_msg.lower() in t.lower(), 15):
         snap('chat-history2'); dump_logcat()
         fail('own message missing from history after reopen')
-    note('CHAT_HISTORY ok (history survives reopen)')
+    # The photo attachment must survive the reopen too — its capability
+    # URL feeds the bubble <Image> directly.
+    img_back = False
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        ui_dump()
+        if count_imageviews() >= 1 and find_node(
+                lambda t, d, c: 'booking conversation' in t.lower()):
+            img_back = True
+            break
+        if not ensure_chat_room('e2e'):
+            time.sleep(2)
+        time.sleep(4)
+    if not img_back:
+        snap('chat-no-img-history'); dump_logcat()
+        fail('image bubble missing after reopening the thread')
+    note('CHAT_HISTORY ok (history + image survive reopen)')
 
     STAGE = 'CHAT_PROV'
     sh('adb', 'shell', 'pm', 'clear', PKG)
@@ -1921,6 +2161,20 @@ def main():
     if not ui_wait_pred(lambda t, d, c: c2p_msg.lower() in t.lower(), 45):
         snap('chat-prov-no-msg'); dump_logcat()
         fail('customer message not visible in provider room')
+    # The provider must see the photo too — its capability URL is fetched
+    # by the bubble <Image> under the provider's own session.
+    img_prov = False
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        ui_dump()
+        if count_imageviews() >= 1 and find_node(
+                lambda t, d, c: 'booking conversation' in t.lower()):
+            img_prov = True
+            break
+        time.sleep(4)
+    if not img_prov:
+        snap('chat-prov-no-img'); dump_logcat()
+        fail('image bubble not visible in provider room')
     if not chat_send(p2c2_msg):
         snap('chat-prov-send'); dump_logcat()
         fail('provider could not send a reply')
@@ -1983,6 +2237,7 @@ def main():
         fail('chat_message notifications still unread after opening room')
     note('CHAT_READ ok (room opened; messages + notifications read)')
 
+    assert_no_hosted()
     dump_logcat()
     sh('adb', 'shell', 'am', 'force-stop', PKG, check=False)
     note('E2E complete: signin + saved-locations CRUD + restart + '
