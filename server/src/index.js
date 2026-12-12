@@ -463,7 +463,8 @@ fastify.get('/v1/photos/:pid', async (req, reply) => {
 // loadBookingAuthorized — no existence leak.
 const CHAT_STATUSES = new Set(['accepted', 'on_the_way', 'arrived', 'in_progress', 'completed']);
 const msgRow = (m) => ({ id: m.id, booking_id: m.booking_id, sender_id: m.sender_id,
-  receiver_id: m.receiver_id, content: m.content, is_read: m.is_read, created_at: m.created_at });
+  receiver_id: m.receiver_id, content: m.content, message_type: m.message_type,
+  image_url: m.image_url, is_read: m.is_read, created_at: m.created_at });
 
 async function loadChatBooking(id, user, reply) {
   const b = await loadBookingAuthorized(id, user);
