@@ -540,7 +540,8 @@ def chat_send(msg):
         return got == msg_
 
     for _attempt in range(5):
-        if not ensure_chat_room('e2e'):
+        if not ensure_chat_room(('e2e', 'photo', 'staging customer one',
+                                 'staging provider one')):
             continue
         if type_into_room(msg):
             break
@@ -2222,7 +2223,8 @@ def main():
     STAGE = 'CHAT_HISTORY'
     sh('adb', 'shell', 'input', 'keyevent', '4', check=False)  # room -> list
     time.sleep(2)
-    if not ensure_chat_room('e2e'):
+    # Preview is now '📷 Photo' — 'e2e' no longer appears in the row.
+    if not ensure_chat_room('photo'):
         snap('chat-reopen'); dump_logcat()
         fail('could not reopen the chat thread')
     if not ui_wait_pred(
@@ -2243,7 +2245,7 @@ def main():
                 lambda t, d, c: 'booking conversation' in t.lower()):
             img_back = True
             break
-        if not ensure_chat_room('e2e'):
+        if not ensure_chat_room('photo'):
             time.sleep(2)
         time.sleep(4)
     if not img_back:
@@ -2273,10 +2275,11 @@ def main():
         fail('provider Messages tab not found')
     # ProviderMessagesScreen lists conversations (get_provider_conversations)
     # with last_message preview — the customer's 'e2e c2p' is latest.
-    if not ui_wait_pred(lambda t, d, c: 'e2e' in t.lower(), 60):
+    if not ui_wait_pred(lambda t, d, c: 'staging customer one'
+                        in t.lower(), 60):
         snap('chat-prov-no-thread'); dump_logcat()
         fail('provider conversation list empty')
-    if not ensure_chat_room('e2e'):
+    if not ensure_chat_room('staging customer one'):
         snap('chat-prov-room'); dump_logcat()
         fail('provider ChatRoom did not open')
     if not ui_wait_pred(lambda t, d, c: c2p_msg.lower() in t.lower(), 45):
