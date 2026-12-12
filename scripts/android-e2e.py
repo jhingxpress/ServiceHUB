@@ -615,16 +615,13 @@ def count_imageviews():
                if 'ImageView' in (el.get('class') or ''))
 
 
-def tap_attach_button():
-    """The paperclip/camera icon left of the room input — icon-only like
-    the send button. Primary: tap the glyph node sitting left of the
-    lowest EditText, resolved through click_target to its enclosing
-    TouchableOpacity. Fallback: smallest clickable left of the input."""
+def _lowest_etext_bounds():
+    """(x1,y1,x2,y2) of the lowest EditText — the room's message input."""
     ui_dump()
     try:
         root = ET.fromstring(UI_XML)
     except ET.ParseError:
-        return False
+        return None
     eb = None
     for el in root.iter('node'):
         if 'EditText' in (el.get('class') or ''):
@@ -632,12 +629,20 @@ def tap_attach_button():
                          el.get('bounds') or '')
             if m and (eb is None or int(m.group(2)) > eb[1]):
                 eb = tuple(map(int, m.groups()))
+    return eb
+
+
+def attach_glyph_center():
+    """(x,y) of the icon glyph sitting left of the room input."""
+    eb = _lowest_etext_bounds()
     if not eb:
-        return False
+        return None
     cy = (eb[1] + eb[3]) // 2
-    # Glyph node left of the input — the attach icon renders as a text
-    # glyph; tapping its center reaches the wrapping TouchableOpacity.
     cand = None
+    try:
+        root = ET.fromstring(UI_XML)
+    except ET.ParseError:
+        return None
     for el in root.iter('node'):
         if not (el.get('text') or '').strip():
             continue
@@ -650,11 +655,57 @@ def tap_attach_button():
         if x2 <= eb[0] and abs(cyy - cy) <= 80:
             if cand is None or x2 > cand[0]:
                 cand = (x2, cx, cyy, el.get('text'))
+    return (cand[1], cand[2], cand[3]) if cand else None
+
+
+def tap_attach_button():
+    """The paperclip/camera icon left of the room input — icon-only like
+    the send button. Primary: tap the glyph node sitting left of the
+    lowest EditText, resolved through click_target to its enclosing
+    TouchableOpacity. Fallback: smallest clickable left of the input."""
+    eb = _lowest_etext_bounds()
+    if not eb:
+        return False
+    cy = (eb[1] + eb[3]) // 2
+    cand = attach_glyph_center()
     if cand:
-        hit = click_target(cand[1], cand[2])
+        # The button hugs the LEFT screen edge — a tap at its center
+        # lands in the gesture-nav back-swipe zone and Android consumes
+        # it (logcat shows an OnBackInvokedCallback at tap time, no
+        # onPress). Tap near the button's RIGHT edge instead — still
+        # inside the touchable, clear of the edge gesture zone.
+        try:
+            root = ET.fromstring(UI_XML)
+            best = None
+            for el in root.iter('node'):
+                if el.get('clickable') != 'true':
+                    continue
+                m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                             el.get('bounds') or '')
+                if not m:
+                    continue
+                x1, y1, x2, y2 = map(int, m.groups())
+                if x1 <= cand[0] <= x2 and y1 <= cand[1] <= y2:
+                    area = (x2 - x1) * (y2 - y1)
+                    if best is None or area < best[0]:
+                        best = (area, x1, y1, x2, y2)
+            if best:
+                _, bx1, by1, bx2, by2 = best
+                tap_xy(min(bx2 - 8, eb[0] - 6), (by1 + by2) // 2)
+                note(f'tapped attach right-edge at '
+                     f'{min(bx2 - 8, eb[0] - 6)},{(by1 + by2) // 2} '
+                     f'(glyph {cand[2]!r})')
+                return True
+        except ET.ParseError:
+            pass
+        hit = click_target(cand[0], cand[1])
         tap_xy(hit[0], hit[1])
-        note(f'tapped attach glyph {cand[3]!r} at {hit[0]},{hit[1]}')
+        note(f'tapped attach glyph {cand[2]!r} at {hit[0]},{hit[1]}')
         return True
+    try:
+        root = ET.fromstring(UI_XML)
+    except ET.ParseError:
+        return False
     best = None
     for el in root.iter('node'):
         if el.get('clickable') != 'true':
@@ -680,11 +731,36 @@ def pick_gallery_photo(timeout_s=90):
     Android photo picker -> first thumbnail -> uCrop confirm. Returns
     True once the picker/cropper sequence is done (upload continues in
     the app afterwards)."""
-    if not tap_attach_button():
-        note('attach: no clickable left of input')
-        return False
-    if not ui_wait_pred(lambda t, d, c: 'gallery' in t.lower()
-                        or 'camera' in t.lower(), 15):
+    def alert_up():
+        return find_node(lambda t, d, c: 'gallery' in t.lower()
+                         or 'camera' in t.lower())
+
+    alert_ok = False
+    for attempt in range(4):
+        if not tap_attach_button():
+            note(f'attach tap{attempt + 1}: no icon found')
+        # Alternate a plain tap with a longer swipe-press — a fast
+        # synthetic tap can miss RN's responder negotiation on some
+        # touchables.
+        for _ in range(4):
+            time.sleep(1.5)
+            ui_dump()
+            if alert_up():
+                alert_ok = True
+                break
+        if alert_ok:
+            break
+        note(f'attach attempt {attempt + 1}: no alert '
+             f'(texts={visible_texts(8)})')
+        # retry with a slow press near the button's right edge — the
+        # glyph center sits inside the gesture-nav back-swipe zone.
+        g = attach_glyph_center()
+        if g:
+            gx = min(g[0] + 55, 150)
+            sh('adb', 'shell', 'input', 'swipe', str(gx), str(g[1]),
+               str(gx), str(g[1]), '250', check=False)
+            note(f'attach slow-press at {gx},{g[1]}')
+    if not alert_ok:
         snap('attach-no-alert'); dump_logcat()
         fail('Send Photo alert did not appear')
     if not tap_node(lambda t, d, c: t.strip().lower() == 'gallery',
