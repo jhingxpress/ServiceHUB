@@ -274,7 +274,10 @@ ck "REST msg race: one notification" "$(curl -s $B/v1/notifications -H "Authoriz
 # via /v1/uploads (capability URL), send a REST image message carrying
 # /v1/photos/<id>, which claims the photo onto the booking in the same
 # transaction so bearer access is limited to its two participants.
-CKP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png")
+# Fresh bytes — s.png already exists bound to $BID from the booking-photo
+# dedupe path, so a distinct file keeps this photo genuinely unlinked.
+printf 'c\x89PNG\r\n\x1a\nchatpng%s' "$RANDOM" > "$IDEM_DIR/c.png"
+CKP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/c.png")
 CPID=$(echo "$CKP" | J "['photo']['id']"); CKEY=$(echo "$CKP" | J "['photo']['access_key']")
 ck "chat photo upload -> id" "$([ -n "$CPID" ] && [ "$CPID" != None ] && echo yes)" yes
 ck "unlinked chat photo denied to other party -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$CPID -H "Authorization: Bearer $AT2")" 404
@@ -298,7 +301,7 @@ ck "image same key diff attachment -> 409" "$(curl -s -o /dev/null -w '%{http_co
 ck "deliberate 2nd send same photo -> new row" "$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$CPID?k=$CKEY\",\"client_key\":\"$IMCK-b\"}" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['rows'][0]['id'] != '$IMID')")" True
 # Someone else's photo cannot be attached: uploader mismatch rolls back
 # the whole send (no message row, no notification).
-FKP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT3" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png")
+FKP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT3" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/c.png")
 FPID=$(echo "$FKP" | J "['photo']['id']"); FKEY=$(echo "$FKP" | J "['photo']['access_key']")
 ck "foreign attachment -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$FPID?k=$FKEY\",\"client_key\":\"$IMCK-f\"}")" 403
 ck "foreign photo stays unlinked" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$FPID -H "Authorization: Bearer $AT1")" 404
