@@ -389,10 +389,12 @@ fastify.post('/v1/uploads', { preHandler: fastify.auth }, async (req, reply) => 
   if (!Buffer.isBuffer(buf) || !buf.length) return reply.code(400).send({ error: 'empty file' });
   if (buf.length > MAX_PHOTO_BYTES) return reply.code(413).send({ error: 'photo over 5 MB' });
   const sha = crypto.createHash('sha256').update(buf).digest('hex');
-  // Retried upload after a lost response: return the existing row (linked or
-  // not) instead of writing the bytes twice.
+  // Retried upload after a lost response: return the existing row instead
+  // of writing the bytes twice — but only an UNLINKED one. A row already
+  // claimed onto a booking stays bound to it; minting a fresh unlinked row
+  // keeps every upload claimable (same image sent to a new conversation).
   const { rows: [dup] } = await pool.query(
-    'SELECT * FROM booking_photos WHERE uploaded_by=$1 AND sha256=$2 ORDER BY created_at LIMIT 1',
+    'SELECT * FROM booking_photos WHERE uploaded_by=$1 AND sha256=$2 AND booking_id IS NULL ORDER BY created_at LIMIT 1',
     [req.user.sub, sha]);
   if (dup) {
     // Rows created by the booking-scoped endpoint have no access_key — mint
@@ -413,7 +415,7 @@ fastify.post('/v1/uploads', { preHandler: fastify.auth }, async (req, reply) => 
      RETURNING *`, [rel, ct, buf.length, sha, req.user.sub, key]);
   if (!ins) {
     const { rows: [d2] } = await pool.query(
-      'SELECT * FROM booking_photos WHERE uploaded_by=$1 AND sha256=$2 ORDER BY created_at LIMIT 1',
+      'SELECT * FROM booking_photos WHERE uploaded_by=$1 AND sha256=$2 AND booking_id IS NULL ORDER BY created_at LIMIT 1',
       [req.user.sub, sha]);
     return reply.code(200).send({ photo: { ...photoRow(d2), access_key: d2.access_key } });
   }

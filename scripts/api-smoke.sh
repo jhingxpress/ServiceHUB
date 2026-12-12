@@ -308,6 +308,14 @@ ck "foreign photo stays unlinked" "$(curl -s -o /dev/null -w '%{http_code}' $B/v
 ck "no phantom image message" "$(curl -s $B/v1/bookings/$RBID/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for m in d['messages'] if m.get('client_key')=='$IMCK-f'))")" 0
 # An attachment bound to this booking can't be re-bound to another one.
 ck "claimed photo on other booking -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$BID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$CPID?k=$CKEY\",\"client_key\":\"$IMCK-x\"}")" 403
+# Re-uploading the SAME bytes after the photo was claimed must mint a
+# fresh unlinked row (not hand back the bound one), so sending the same
+# image to a different conversation can claim it — the path the app hits
+# whenever a user re-sends a picture to a new booking's chat.
+RUP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/c.png")
+RPID=$(echo "$RUP" | J "['photo']['id']"); RKEY=$(echo "$RUP" | J "['photo']['access_key']")
+ck "re-upload of claimed bytes -> fresh id" "$([ -n "$RPID" ] && [ "$RPID" != None ] && [ "$RPID" != "$CPID" ] && echo yes)" yes
+ck "re-uploaded attachment claims -> id" "$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$RPID?k=$RKEY\",\"client_key\":\"$IMCK-r\"}" | J "['rows'][0]['id']" | python3 -c "import sys,uuid;u=sys.stdin.read().strip();print('ok' if u and u!='None' else 'bad')")" ok
 
 P "booking-status race"
 # The transition legality check lives inside the UPDATE's WHERE — under a
