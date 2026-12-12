@@ -1466,12 +1466,19 @@ def main():
                 except Exception:
                     see_alls = []
                 if see_alls:
-                    tap_xy(*min(see_alls, key=lambda p: abs(p[1] - tp_y)))
+                    sx, sy = min(see_alls, key=lambda p: abs(p[1] - tp_y))
+                    tap_xy(*click_target(sx, sy))
                     note('tapped See all on the Top Providers row')
                     time.sleep(4)
                     grant_dialogs()
                     ui_dump()
-                    # ProviderList: first clickable card below header
+                    low2 = UI_XML.lower()
+                    if 'no services found' in low2 or 'lowest price' in low2 \
+                            or 'most reviews' in low2:
+                        continue  # wrong landing — top-of-loop backs out
+                    # ProviderList: first full-width clickable card below
+                    # the header. Category grid tiles/filter chips are
+                    # narrow — requiring ~full screen width skips them.
                     try:
                         root = ET.fromstring(UI_XML)
                         for el in root.iter('node'):
@@ -1483,15 +1490,18 @@ def main():
                             if not m2:
                                 continue
                             x1, y1, x2, y2 = map(int, m2.groups())
-                            if y1 > 350 and (y2 - y1) > 80:
+                            if y1 > 350 and (y2 - y1) > 80 \
+                                    and (x2 - x1) > 700:
                                 tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
                                 note(f'tapped first list card at y={y1}')
                                 time.sleep(5)
                                 break
                     except ET.ParseError:
                         pass
-                    reached = True
-                    break
+                    # Don't break blind — the next loop iteration verifies
+                    # 'book service' actually rendered or backs out of a
+                    # wrong landing.
+                    continue
             scroll_down(1)
         time.sleep(4)
         snap('04-storefront')
