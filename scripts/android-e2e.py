@@ -496,10 +496,11 @@ def chat_send(msg):
         return best, best_y
 
     def type_into_room(msg_):
-        # First tap focuses the field; the KeyboardAvoidingView resize then
-        # remounts it and drops focus (~50ms, per logcat). Settle, re-dump
-        # for fresh bounds, tap AGAIN, then type.
-        for tap_pass in range(2):
+        # Tap until the IME is actually shown — typing with no focused
+        # field sprays keyevents at whatever view has focus instead (a
+        # space 'clicks' it — that's what pops the room). The KAV resize
+        # drops the first focus (~50ms), so retap while it isn't up.
+        for tap_pass in range(3):
             el, y = lowest_etext()
             if el is None:
                 note(f'chat input: no EditText (texts={visible_texts(8)})')
@@ -510,14 +511,26 @@ def chat_send(msg):
                  f'(texts={visible_texts(6)})')
             tap_xy((int(m.group(1)) + int(m.group(3))) // 2,
                    (int(m.group(2)) + int(m.group(4))) // 2)
-            time.sleep(2.5 if tap_pass == 0 else 1.0)
+            shown = False
+            for _ in range(5):
+                time.sleep(0.6)
+                if ime_shown():
+                    shown = True
+                    break
+            if shown:
+                break
             ui_dump()
+        if not shown:
+            note('chat input: IME never shown — not typing blind')
+            return False
+        ui_dump()
         el2, _ = lowest_etext()
         note('chat input: focused=%s before typing'
              % ((el2.get('focused') or '?') if el2 is not None else 'no-et'))
+        pre = (el2.get('text') or '') if el2 is not None else ''
         sh('adb', 'shell', 'input', 'keyevent', '123', check=False)
-        sh('adb', 'shell', 'input', 'keyevent', *(['67'] * 60),
-           check=False)
+        sh('adb', 'shell', 'input', 'keyevent',
+           *(['67'] * max(len(pre), 30)), check=False)
         type_text(msg_)
         time.sleep(0.8)
         ui_dump()
@@ -526,7 +539,7 @@ def chat_send(msg):
         note(f'chat input: got={got!r}')
         return got == msg_
 
-    for _attempt in range(3):
+    for _attempt in range(5):
         if not ensure_chat_room('e2e'):
             continue
         if type_into_room(msg):
