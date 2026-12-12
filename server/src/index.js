@@ -800,11 +800,32 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
       const imgRef = typeof imageUrl === 'string'
         ? imageUrl.match(/\/v1\/photos\/([0-9a-f-]{36})/i) : null;
       if (imgRef) {
-        const { rowCount: claimed } = await client.query(
-          `UPDATE booking_photos SET booking_id=$1
-            WHERE id=$2 AND uploaded_by=$3 AND (booking_id IS NULL OR booking_id=$1)`,
-          [b.id, imgRef[1], req.user.sub]);
-        if (!claimed) {
+        const { rows: [ph] } = await client.query(
+          'SELECT id, booking_id, uploaded_by, sha256 FROM booking_photos WHERE id=$1',
+          [imgRef[1]]);
+        let ok = !!ph && ph.uploaded_by === req.user.sub;
+        if (ok && ph.booking_id === null) {
+          // Unlinked upload — bind it, unless identical bytes are already
+          // attached to this booking ((booking_id, sha256) is unique; the
+          // capability URL in image_url carries access either way).
+          const { rows: [sameSha] } = await client.query(
+            'SELECT id FROM booking_photos WHERE booking_id=$1 AND sha256=$2 AND id<>$3 LIMIT 1',
+            [b.id, ph.sha256, ph.id]);
+          if (!sameSha) {
+            try {
+              const { rowCount } = await client.query(
+                'UPDATE booking_photos SET booking_id=$1 WHERE id=$2 AND booking_id IS NULL',
+                [b.id, ph.id]);
+              ok = rowCount === 1;
+            } catch (e) {
+              // A concurrent send bound identical bytes first — satisfied.
+              if (e.code !== '23505') throw e;
+            }
+          }
+        } else if (ok) {
+          ok = ph.booking_id === b.id;
+        }
+        if (!ok) {
           await client.query('ROLLBACK');
           return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
         }
