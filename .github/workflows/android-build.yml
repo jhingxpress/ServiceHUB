@@ -1,0 +1,161 @@
+name: android-build
+
+# Gradle smoke build of the prebuilt android/ project. Independent of the
+# staging deploy: a failure here informs review but does not gate it.
+# iOS has no ios/ directory in this repo — it is verified by typecheck only.
+on:
+  push:
+    branches: [web-preview-support]
+  workflow_dispatch:
+
+jobs:
+  assembleDebug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Browser-embeddable anon credentials only — same values as ci.yml.
+      EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
+      EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: install (committed lockfile)
+        run: npm ci
+      - name: assembleDebug
+        working-directory: android
+        run: |
+          set -o pipefail
+          if ! bash ./gradlew :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log; then
+            # Logs need repo auth to view — surface the failure tail as
+            # check-run annotations, which are anonymously readable.
+            (grep -nE "error:|FAILED|FAILURE|Exception|Caused by" /tmp/gradle.log | tail -30 || true) | while IFS= read -r l; do
+              echo "::error title=gradle::${l}"
+            done
+            (tail -30 /tmp/gradle.log || true) | while IFS= read -r l; do echo "::error::${l}"; done
+            exit 1
+          fi
+
+  # Runtime smoke of the original UI on a GitHub-hosted emulator against the
+  # VPS staging backend. The debug APK is built with EXPO_PUBLIC_API_BASE
+  # pointing at staging, which routes the app through apiFacade (the same
+  # code path the web preview uses) instead of hosted Supabase.
+  android-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      EXPO_PUBLIC_API_BASE: https://134.255.225.158:8443/api
+      E2E_EMAIL: customer1@staging.servicehub.local
+      E2E_PROVIDER_EMAIL: provider1@staging.servicehub.local
+      APK_PATH: android/app/build/outputs/apk/release/app-release.apk
+      # Same anon vars as assembleDebug so the bundle is comparable.
+      EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
+      EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: install (committed lockfile)
+        run: npm ci
+      - name: pin staging TLS trust (CI-only, not committed)
+        run: |
+          # The staging nginx serves a self-signed cert. Fetch the live cert
+          # and pin it for this debug build only — production manifests are
+          # untouched.
+          mkdir -p android/app/src/main/res/raw android/app/src/main/res/xml
+          openssl s_client -connect 134.255.225.158:8443 \
+            -servername 134.255.225.158 </dev/null 2>/dev/null \
+            | openssl x509 > android/app/src/main/res/raw/staging_ca.pem
+          grep -q "BEGIN CERTIFICATE" android/app/src/main/res/raw/staging_ca.pem
+          cat > android/app/src/main/res/xml/network_security_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+            <domain-config cleartextTrafficPermitted="false">
+              <domain includeSubdomains="false">134.255.225.158</domain>
+              <trust-anchors>
+                <certificates src="@raw/staging_ca"/>
+              </trust-anchors>
+            </domain-config>
+          </network-security-config>
+          EOF
+          sed -i 's|<application |<application android:networkSecurityConfig="@xml/network_security_config" |' \
+            android/app/src/main/AndroidManifest.xml
+          grep -c networkSecurityConfig android/app/src/main/AndroidManifest.xml
+      - name: fetch staging seed credential over deploy SSH
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_HOST_KEY_ED25519: ${{ secrets.SERVICEHUB_VPS_HOST_KEY_ED25519 }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "$VPS_HOST ssh-ed25519 $VPS_HOST_KEY_ED25519" > ~/.ssh/known_hosts
+          printf '%s\n' "${{ secrets.SERVICEHUB_VPS_DEPLOY_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p "$VPS_SSH_PORT" \
+            "$VPS_DEPLOY_USER@$VPS_HOST" \
+            "sudo -n /usr/local/sbin/servicehub-deploy seed-env" > seed.env
+          PW=$(sed -n 's/^SEED_CUSTOMER_PASSWORD=//p' seed.env)
+          PPW=$(sed -n 's/^SEED_PROVIDER_PASSWORD=//p' seed.env)
+          [ -n "$PW" ] || { echo "seed password unavailable"; exit 1; }
+          [ -n "$PPW" ] || { echo "provider seed password unavailable"; exit 1; }
+          echo "E2E_PASSWORD=$PW" >> "$GITHUB_ENV"
+          echo "E2E_PROVIDER_PASSWORD=$PPW" >> "$GITHUB_ENV"
+          rm -f seed.env
+          echo "seed credential fetched"
+      - name: assembleRelease (staging backend, embedded bundle)
+        working-directory: android
+        run: |
+          set -o pipefail
+          # Release variant: the debug build is an expo-dev-client launcher
+          # that waits for a Metro server; release embeds the production JS
+          # bundle — the actual staging binary users would run.
+          if ! bash ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log; then
+            (tail -30 /tmp/gradle.log || true) | while IFS= read -r l; do echo "::error::${l}"; done
+            exit 1
+          fi
+          ls -la app/build/outputs/apk/release/
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+      - name: emulator e2e — launch, sign-in, booking vs VPS staging
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          # google_apis (GMS) — expo-location's fused provider needs Play
+          # Services; AOSP fails getCurrentPositionAsync with "unsatisfied
+          # device settings". Launcher ANRs are handled by the driver.
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          force-avd-creation: false
+          cores: 4
+          ram-size: 4096M
+          heap-size: 768M
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: python3 scripts/android-e2e.py
+      - name: upload e2e evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-artifacts
+          path: artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

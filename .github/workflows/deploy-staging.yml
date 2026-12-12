@@ -1,0 +1,321 @@
+name: deploy-staging
+
+on:
+  # workflow_dispatch works once this file lands on the default branch.
+  # For staging the manual trigger is a push to the approved release
+  # branch below; the ref guard keeps it scoped.
+  workflow_dispatch:
+  push:
+    branches: [web-preview-support]
+
+concurrency:
+  # Serialized deployments: one staging deploy at a time.
+  group: servicehub-staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  migration-test:
+    # Runs migrations on a fresh DB and on the pre-002 schema with existing
+    # notification rows (mixed read state), then boots the API on both.
+    runs-on: ubuntu-latest
+    services:
+      pg:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: servicehub
+          POSTGRES_PASSWORD: testpw
+          POSTGRES_DB: servicehub
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U servicehub -d servicehub"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DATABASE_URL: postgres://servicehub:testpw@localhost:5432/servicehub
+      JWT_SECRET: migration-test-secret
+      PORT: 8089
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: install API deps (no lockfile in server/, same as Dockerfile)
+        run: npm install --prefix server --no-audit --no-fund
+      - name: facade write-guard tests (patchGuard + apiFacade boundary)
+        # Fail-closed filter handling at the facade boundary: supported eq
+        # predicates are preserved, anything else must error BEFORE any
+        # request is sent — no silent owner-wide writes.
+        run: npx -y tsx@4.23.1 --tsconfig scripts/tsconfig.guard.json scripts/patch-guard.test.ts
+      - name: fresh database — full migrate + API boot
+        run: |
+          node server/src/migrate.js
+          node server/src/index.js & echo $! > api.pid
+          ok=""; for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8089/healthz && { ok=1; break; } || sleep 1
+          done
+          kill $(cat api.pid) 2>/dev/null || true
+          [ -n "$ok" ] || { echo "API did not reach healthz on fresh DB"; exit 1; }
+      - name: client_key scope — same key, two customers, both insert (DB-level)
+        # Exercises the exact ON CONFLICT clause POST /v1/bookings uses.
+        # Per-customer index: C1 replay is a no-op, C2 with the same key must
+        # still insert — the old global index would wrongly block C2.
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO users(email,password_hash,full_name,role)
+            VALUES('c1@t','x','C1','customer'),('c2@t','x','C2','customer'),('p@t','x','P','provider');
+          INSERT INTO providers(id,business_name) SELECT id,'P' FROM users WHERE email='p@t';
+          INSERT INTO services(provider_id,name,price) SELECT id,'S',100 FROM providers;
+          INSERT INTO bookings(customer_id,provider_id,service_id,address,client_key)
+            SELECT u.id, s.provider_id, s.id, '1 St', 'k1' FROM users u, services s WHERE u.email='c1@t'
+            ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING;
+          INSERT INTO bookings(customer_id,provider_id,service_id,address,client_key)
+            SELECT u.id, s.provider_id, s.id, '1 St', 'k1' FROM users u, services s WHERE u.email='c1@t'
+            ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING;
+          INSERT INTO bookings(customer_id,provider_id,service_id,address,client_key)
+            SELECT u.id, s.provider_id, s.id, '1 St', 'k1' FROM users u, services s WHERE u.email='c2@t'
+            ON CONFLICT (customer_id, client_key) WHERE client_key IS NOT NULL DO NOTHING;
+          SQL
+          N=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM bookings WHERE client_key='k1'")
+          [ "$N" = 2 ] || { echo "expected 2 bookings for shared key across customers, got $N"; exit 1; }
+      - name: photo-orphan audit — fixture classification (real pg + temp volume)
+        # Disposable fixtures: a stale file, a fresh (in-flight-looking) file,
+        # and a file matching a booking_photos row. Dry-run must flag only the
+        # stale one and report the missing-metadata case for a row without a file.
+        run: |
+          mkdir -p /tmp/aud/bkid
+          printf 'stale' > /tmp/aud/stale.bin && touch -d '2 days ago' /tmp/aud/stale.bin
+          printf 'fresh' > /tmp/aud/fresh.bin
+          printf 'PNG' > /tmp/aud/bkid/real.png
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO booking_photos(booking_id,filename,content_type,size,sha256,uploaded_by)
+            SELECT b.id,'bkid/real.png','image/png',3,'x',b.customer_id
+            FROM bookings b WHERE b.client_key='k1' LIMIT 1;
+          INSERT INTO booking_photos(booking_id,filename,content_type,size,sha256,uploaded_by)
+            SELECT b.id,'bkid/gone.png','image/png',3,'y',b.customer_id
+            FROM bookings b WHERE b.client_key='k1' LIMIT 1;
+          SQL
+          UPLOAD_DIR=/tmp/aud node server/scripts/photo-orphan-audit.js --grace 3600 --json > /tmp/aud-report.json
+          node -e "
+            const r = require('/tmp/aud-report.json');
+            const assert = require('assert');
+            assert.strictEqual(r.mode, 'dry-run');
+            assert.strictEqual(r.referenced, 1);
+            assert.strictEqual(r.orphans, 1, JSON.stringify(r.orphan_list));
+            assert.strictEqual(r.orphan_list[0].file, 'stale.bin');
+            assert.strictEqual(r.orphans_protected, 1);
+            assert.strictEqual(r.protected_list[0].file, 'fresh.bin');
+            assert.deepStrictEqual(r.missing_list, ['bkid/gone.png']);
+            assert.ok(!r.orphan_list.some(o => o.file.includes('real.png')));
+            console.log('audit fixture classification OK');
+          "
+      - name: pre-notifications schema — upgrade preserves rows + read state
+        run: |
+          psql "$DATABASE_URL" -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO servicehub; GRANT ALL ON SCHEMA public TO public;"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f server/migrations/000_schema.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f server/migrations/001_booking_status.sql
+          psql "$DATABASE_URL" -c "INSERT INTO schema_migrations(name) VALUES('000_schema.sql'),('001_booking_status.sql')"
+          psql "$DATABASE_URL" -c "INSERT INTO users(email,password_hash,full_name,role) VALUES('u1@t','x','U1','customer'),('u2@t','x','U2','customer')"
+          psql "$DATABASE_URL" -c "INSERT INTO notifications(user_id,type,title,body,is_read) SELECT id,'t','old-read','b',true FROM users WHERE email='u1@t'"
+          psql "$DATABASE_URL" -c "INSERT INTO notifications(user_id,type,title,body,is_read) SELECT id,'t','old-unread','b',false FROM users WHERE email='u2@t'"
+          node server/src/migrate.js
+          R=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM notifications WHERE is_read=true AND title='old-read'")
+          U=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM notifications WHERE is_read=false AND title='old-unread'")
+          B=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM information_schema.columns WHERE table_name='notifications' AND column_name='booking_id'")
+          K=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM information_schema.columns WHERE table_name='bookings' AND column_name='client_key'")
+          # 005: per-customer key scope — composite partial index must replace
+          # the old global one (cross-customer key reuse must not collide).
+          KI=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM pg_indexes WHERE indexname='ux_bookings_customer_client_key'")
+          KO=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM pg_indexes WHERE indexname='ux_bookings_client_key'")
+          [ "$R" = 1 ] && [ "$U" = 1 ] && [ "$B" = 1 ] && [ "$K" = 1 ] && [ "$KI" = 1 ] && [ "$KO" = 0 ] \
+            || { echo "upgrade check failed: read=$R unread=$U booking_id=$B client_key=$K cidx=$KI oidx=$KO"; exit 1; }
+          node server/src/index.js & echo $! > api.pid
+          ok=""; for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8089/healthz && { ok=1; break; } || sleep 1
+          done
+          kill $(cat api.pid) 2>/dev/null || true
+          [ -n "$ok" ] || { echo "API did not reach healthz after upgrade"; exit 1; }
+
+  deploy:
+    needs: migration-test
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # Packages live under the repo owner's GHCR namespace; GITHUB_TOKEN
+      # with packages:write pushes. The VPS receives the exact images via
+      # docker save/load, so no registry credentials live on the host.
+      IMAGE_WEB: ghcr.io/jhingxpress/servicehub-web
+      IMAGE_API: ghcr.io/jhingxpress/servicehub-web
+      API_TAG: api-sha-${{ github.sha }}
+      # Hosted-Supabase vars are intentionally NOT set for the web staging
+      # build: the facade path (EXPO_PUBLIC_API_BASE) replaces them and the
+      # exported bundle must not reference the hosted project. Mobile/EAS
+      # builds supply these values separately.
+      EXPO_PUBLIC_SUPABASE_URL: ""
+      EXPO_PUBLIC_SUPABASE_ANON_KEY: ""
+      # reCAPTCHA v3 site key (browser-visible by design). Pulled from the
+      # staging environment; empty string keeps the prior behavior
+      # (execute() rejects at the captcha step). The matching SECRET key
+      # lives only in the Supabase Edge Function env, never in the bundle.
+      EXPO_PUBLIC_RECAPTCHA_SITE_KEY: ${{ secrets.EXPO_PUBLIC_RECAPTCHA_SITE_KEY }}
+      # Self-hosted backend for the web build: same-origin '/api' path,
+      # proxied by the preview nginx to servicehub-api. Mobile builds keep
+      # the hosted Supabase config above.
+      EXPO_PUBLIC_API_BASE: /api
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: guard - approved deploy ref only
+        # The approved release ref. Update to refs/heads/main once the web
+        # preview branch merges.
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/web-preview-support|refs/heads/main) ;;
+            *) echo "ref $GITHUB_REF is not approved for staging deploy"; exit 1 ;;
+          esac
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: install (committed lockfile)
+        run: npm ci
+
+      - name: typecheck
+        run: npm run typecheck
+
+      - name: API syntax check
+        run: node --check server/src/index.js && node --check server/src/migrate.js
+
+      - name: export web bundle
+        run: npx expo export --platform web
+
+      - name: defer app bundle behind static login
+        run: node scripts/prepare-web.mjs
+
+      - name: no hosted-Supabase calls in bundle
+        run: |
+          if grep -r "tnxepxdgqaikmnoyubyn.supabase.co" dist/; then
+            echo "bundle still references hosted Supabase"; exit 1
+          fi
+
+      - name: build + push images (commit-addressed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -f deploy/web/Dockerfile -t "$IMAGE_WEB:sha-$GITHUB_SHA" .
+          docker build -f deploy/api/Dockerfile -t "$IMAGE_API:$API_TAG" .
+          docker push "$IMAGE_WEB:sha-$GITHUB_SHA"
+          docker push "$IMAGE_API:$API_TAG"
+          docker inspect --format '{{.Id}}' "$IMAGE_WEB:sha-$GITHUB_SHA" | tee image-id-web.txt
+          docker inspect --format '{{.Id}}' "$IMAGE_API:$API_TAG" | tee image-id-api.txt
+
+      - name: verify pushed digests
+        run: |
+          for name in web api; do
+            TAG="sha-$GITHUB_SHA"; [ "$name" = api ] && TAG="$API_TAG"
+            REF="ghcr.io/jhingxpress/servicehub-web:$TAG"
+            DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "$REF" | cut -d@ -f2)
+            docker pull "ghcr.io/jhingxpress/servicehub-web@$DIGEST"
+            PULLED=$(docker inspect --format '{{.Id}}' "ghcr.io/jhingxpress/servicehub-web@$DIGEST")
+            [ "$PULLED" = "$(cat image-id-$name.txt)" ] || { echo "$name digest pulls different image"; exit 1; }
+          done
+
+      - name: package images for VPS transfer
+        run: |
+          docker save "$IMAGE_WEB:sha-$GITHUB_SHA" | gzip > "servicehub-web-$GITHUB_SHA.tar.gz"
+          docker save "$IMAGE_API:$API_TAG" | gzip > "servicehub-api-$GITHUB_SHA.tar.gz"
+
+      - name: install SSH deploy identity (host-key pinned)
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_HOST_KEY_ED25519: ${{ secrets.SERVICEHUB_VPS_HOST_KEY_ED25519 }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "$VPS_HOST ssh-ed25519 $VPS_HOST_KEY_ED25519" > ~/.ssh/known_hosts
+          printf '%s\n' "${{ secrets.SERVICEHUB_VPS_DEPLOY_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: stage image tars on VPS
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -P "$VPS_SSH_PORT" \
+            "servicehub-web-$GITHUB_SHA.tar.gz" "servicehub-api-$GITHUB_SHA.tar.gz" \
+            "$VPS_DEPLOY_USER@$VPS_HOST:/opt/servicehub/releases/"
+
+      - name: load + activate release on VPS
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
+          $SSH "gunzip -c /opt/servicehub/releases/servicehub-web-$GITHUB_SHA.tar.gz | sudo -n /usr/local/sbin/servicehub-deploy load"
+          $SSH "gunzip -c /opt/servicehub/releases/servicehub-api-$GITHUB_SHA.tar.gz | sudo -n /usr/local/sbin/servicehub-deploy load"
+          $SSH sudo -n /usr/local/sbin/servicehub-deploy activate \
+            "$GITHUB_SHA" "$IMAGE_WEB:sha-$GITHUB_SHA" "$IMAGE_API:$API_TAG"
+
+      - name: verify running images + health on VPS
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
+          # Sudoers is scoped to the wrapper only; its status reports the
+          # running image ids, health, restarts, and /healthz results.
+          $SSH sudo -n /usr/local/sbin/servicehub-deploy status | tee deploy-status.txt
+          grep -qE "^web .*id=$(cat image-id-web.txt)" deploy-status.txt \
+            || { echo "web image id mismatch"; exit 1; }
+          grep -qE "^api .*id=$(cat image-id-api.txt)" deploy-status.txt \
+            || { echo "api image id mismatch"; exit 1; }
+          grep -q 'web healthz: 200' deploy-status.txt || { echo "web healthz not 200"; exit 1; }
+          grep -q 'api healthz: 200' deploy-status.txt || { echo "api healthz not 200"; exit 1; }
+          grep -qE '^db .*health=healthy' deploy-status.txt || { echo "db not healthy"; exit 1; }
+          INDEX=$($SSH curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8090/)
+          [ "$INDEX" = 200 ] || { echo "web index got $INDEX, want 200"; exit 1; }
+          # The public HTTPS URL must serve this release: prepare-web.mjs
+          # stamps index.html with __SH_REV__=<sha>, so a stale container
+          # (old image still serving) fails the deploy here.
+          REV=$($SSH "curl -sk -m 15 'https://${VPS_HOST}:8443/' | grep -oE '__SH_REV__=\"[0-9a-f]+\"' | head -1")
+          [ "$REV" = "__SH_REV__=\"$GITHUB_SHA\"" ] \
+            || { echo "public URL serves $REV, want $GITHUB_SHA"; exit 1; }
+          echo "verified: web_id=$(cat image-id-web.txt) api_id=$(cat image-id-api.txt) index=$INDEX rev=$REV"
+
+      - name: run API smoke suite on VPS
+        env:
+          VPS_HOST: ${{ secrets.SERVICEHUB_VPS_HOST }}
+          VPS_DEPLOY_USER: ${{ secrets.SERVICEHUB_VPS_DEPLOY_USER }}
+          VPS_SSH_PORT: ${{ secrets.SERVICEHUB_VPS_SSH_PORT }}
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -p $VPS_SSH_PORT $VPS_DEPLOY_USER@$VPS_HOST"
+          scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -P "$VPS_SSH_PORT" \
+            scripts/api-smoke.sh "$VPS_DEPLOY_USER@$VPS_HOST:/tmp/api-smoke.sh"
+          $SSH "bash /tmp/api-smoke.sh" 2>&1 | tee smoke-output.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: upload smoke output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-output
+          path: smoke-output.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: surface smoke failures as annotations
+        # Job logs need repo sign-in; check-run annotations are readable on a
+        # public repo. Surface FAIL lines + tail so failures are diagnosable.
+        if: failure()
+        run: |
+          grep '^FAIL' smoke-output.txt 2>/dev/null | head -8 | while IFS= read -r l; do
+            echo "::error::$l"
+          done
+          tail -3 smoke-output.txt 2>/dev/null | while IFS= read -r l; do
+            echo "::notice::$l"
+          done

@@ -15,15 +15,16 @@ import {
   Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import DateTimePicker, { DateTimePickerEvent } from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
 import * as Location from 'expo-location';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp, useNavigation, useRoute } from '@react-navigation/native';
-import { format } from 'date-fns';
-import { supabase } from '../../lib/supabase';
+import { format } from 'date-fns/format';
+import { supabase, isApiBackend } from '../../lib/supabase';
 import { validateImagePickerAsset } from '../../utils/fileValidation';
+import { newClientKey } from '../../utils/clientKey';
 import { useAuthStore } from '../../stores/authStore';
 import { COLORS, FONTS, SPACING, BORDER_RADIUS, SHADOWS } from '../../constants/theme';
 import Button from '../../components/ui/Button';
@@ -89,6 +90,12 @@ export default function BookingScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [detectingLocation, setDetectingLocation] = useState(false);
+  // One idempotency key per intentional submission (VPS backend only —
+  // hosted Supabase's bookings table has no client_key column). Reused
+  // verbatim across retries of an identical payload so a lost response
+  // replays instead of double-booking; re-minted whenever the details or
+  // the picked photos change, which makes each edit a new submission.
+  const attemptRef = useRef<{ key: string; sig: string } | null>(null);
   const [savedLocations, setSavedLocations] = useState<SavedLocation[]>([]);
   const [activeSavedLocId, setActiveSavedLocId] = useState<string | null>(null);
   const { showError, showSuccess } = useErrorHandler();
@@ -339,24 +346,38 @@ export default function BookingScreen() {
       // Upload photos to storage
       const photoUrls = await uploadPhotos();
 
+      const insertBody: Record<string, unknown> = {
+        customer_id: user.id,
+        provider_id: providerId,
+        service_id: serviceId ?? null,
+        scheduled_date: format(date, 'yyyy-MM-dd'),
+        scheduled_time: format(time, 'HH:mm:ss'),
+        location: location.trim(),
+        latitude: latRef.current,
+        longitude: lngRef.current,
+        booking_city: city.trim() || null,
+        booking_province: province.trim() || null,
+        notes: notes.trim() || null,
+        photo_urls: photoUrls,
+        total_amount: price ?? null,
+        status: 'pending',
+      };
+      if (isApiBackend) {
+        const sig = JSON.stringify({
+          p: providerId, s: serviceId ?? null,
+          d: insertBody.scheduled_date, t: insertBody.scheduled_time,
+          a: insertBody.location, c: insertBody.booking_city,
+          v: insertBody.booking_province, n: insertBody.notes, ph: photos,
+        });
+        if (attemptRef.current?.sig !== sig) {
+          attemptRef.current = { key: newClientKey(), sig };
+        }
+        insertBody.client_key = attemptRef.current!.key;
+      }
+
       const { data, error } = await supabase
         .from('bookings')
-        .insert({
-          customer_id: user.id,
-          provider_id: providerId,
-          service_id: serviceId ?? null,
-          scheduled_date: format(date, 'yyyy-MM-dd'),
-          scheduled_time: format(time, 'HH:mm:ss'),
-          location: location.trim(),
-          latitude: latRef.current,
-          longitude: lngRef.current,
-          booking_city: city.trim() || null,
-          booking_province: province.trim() || null,
-          notes: notes.trim() || null,
-          photo_urls: photoUrls,
-          total_amount: price ?? null,
-          status: 'pending',
-        })
+        .insert(insertBody)
         .select()
         .single();
 

@@ -12,14 +12,18 @@ import {
   Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { RouteProp, useNavigation, useRoute, useFocusEffect } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { format, isToday, isYesterday, parseISO } from 'date-fns';
+import { format } from 'date-fns/format';
+import { isToday } from 'date-fns/isToday';
+import { isYesterday } from 'date-fns/isYesterday';
+import { parseISO } from 'date-fns/parseISO';
 import * as ImagePicker from 'expo-image-picker';
 import ImageView from 'react-native-image-viewing';
-import { supabase } from '../../lib/supabase';
+import { supabase, isApiBackend } from '../../lib/supabase';
 import { validateImagePickerAsset } from '../../utils/fileValidation';
+import { newClientKey } from '../../utils/clientKey';
 import { uploadImageToStorage } from '../../utils/storageUpload';
 import { useAuthStore } from '../../stores/authStore';
 import { COLORS, FONTS, SPACING, BORDER_RADIUS } from '../../constants/theme';
@@ -56,6 +60,13 @@ export default function ChatRoomScreen() {
   const { user } = useAuthStore();
   const flatListRef = useRef<FlatList>(null);
   const channelRef = useRef<any>(null);
+  // One idempotency key per intentional send (VPS backend only — hosted
+  // Supabase's messages table has no client_key column). Bound to the
+  // payload so a failed send that is retried verbatim replays the original
+  // row instead of duplicating; cleared on success so a deliberate repeat
+  // of the same text/image is a new message. Edited payloads re-mint.
+  const textSendRef = useRef<{ key: string; sig: string } | null>(null);
+  const imageSendRef = useRef<{ key: string; sig: string; url: string | null } | null>(null);
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [text, setText] = useState('');
@@ -182,6 +193,30 @@ export default function ChatRoomScreen() {
     };
   }, [bookingId, fetchMessages, markAsRead]);
 
+  // Web (API facade) has no realtime channel — poll while the room is open.
+  // Detect ANY unknown row, not just a new tail: a message committed with
+  // an earlier created_at than the newest local row (e.g. written while our
+  // own send's response was still in flight) must still surface — the
+  // postgres_changes INSERT event would have delivered it on native.
+  const messagesRef = useRef<Message[]>([]);
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
+  useEffect(() => {
+    if (!isApiBackend || !user) return;
+    const t = setInterval(async () => {
+      const { data } = await supabase
+        .from('messages')
+        .select('id, sender_id')
+        .eq('booking_id', bookingId);
+      const known = new Set(messagesRef.current.map((m) => m.id));
+      const fresh = ((data ?? []) as Message[]).filter((r) => !known.has(r.id));
+      if (fresh.length) {
+        await fetchMessages();
+        if (fresh.some((r) => r.sender_id !== user.id)) markAsRead();
+      }
+    }, 4000);
+    return () => clearInterval(t);
+  }, [bookingId, user, fetchMessages, markAsRead]);
+
   useFocusEffect(
     useCallback(() => {
       markAsRead();
@@ -212,13 +247,19 @@ export default function ChatRoomScreen() {
     setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 50);
 
     setSending(true);
-    const payload = {
+    const payload: Record<string, unknown> = {
       booking_id: bookingId,
       sender_id: user.id,
       receiver_id: otherUserId,
       content,
       message_type: 'text',
     };
+    if (isApiBackend) {
+      const sig = JSON.stringify({ c: content });
+      if (textSendRef.current?.sig !== sig)
+        textSendRef.current = { key: newClientKey(), sig };
+      payload.client_key = textSendRef.current!.key;
+    }
     const { data, error } = await supabase
       .from('messages')
       .insert(payload)
@@ -227,9 +268,11 @@ export default function ChatRoomScreen() {
 
     if (error) {
       setText(content);
-      // Revert optimistic message
+      // Revert optimistic message; the key stays bound to this content, so
+      // a retry replays the committed row instead of duplicating it.
       setMessages((prev) => prev.filter((m) => m.id !== optimisticMsg.id));
     } else if (data) {
+      textSendRef.current = null;
       // Replace optimistic with real message
       setMessages((prev) => prev.map((m) => (m.id === optimisticMsg.id ? (data as Message) : m)));
     }
@@ -331,34 +374,65 @@ export default function ChatRoomScreen() {
         ? rawExt
         : 'jpg';
       const mimeType = `image/${fileExt === 'jpg' ? 'jpeg' : fileExt}`;
-      const fileName = `${Date.now()}.${fileExt}`;
-      const filePath = `${bookingId}/${fileName}`;
 
-      console.log('[ChatUpload] filePath:', filePath, 'mimeType:', mimeType);
-      const publicUrl = await uploadImageToStorage(
-        'chat-media',
-        filePath,
-        uri,
-        mimeType
-      );
+      let publicUrl: string;
+      let clientKey: string | null = null;
+      if (isApiBackend) {
+        // One idempotency key + one attachment per intentional send. The
+        // uploaded capability URL is kept on the attempt ref, so a retry
+        // after a lost response replays byte-identical instead of
+        // re-uploading or conflicting on a fresh URL.
+        const sig = JSON.stringify({ i: uri });
+        if (imageSendRef.current?.sig !== sig)
+          imageSendRef.current = { key: newClientKey(), sig, url: null };
+        const att = imageSendRef.current!;
+        clientKey = att.key;
+        if (!att.url) {
+          const filePath = `${bookingId}/${att.key}.${fileExt}`;
+          console.log('[ChatUpload] filePath:', filePath, 'mimeType:', mimeType);
+          const blob = await (await fetch(uri)).blob();
+          const { error: upErr } = await supabase.storage
+            .from('chat-media')
+            .upload(filePath, blob, { contentType: mimeType });
+          if (upErr) throw new Error(upErr.message);
+          att.url = supabase.storage
+            .from('chat-media')
+            .getPublicUrl(filePath).data.publicUrl;
+          if (!att.url) throw new Error('upload returned no URL');
+        }
+        publicUrl = att.url;
+      } else {
+        // Legacy hosted-Supabase build — direct storage upload, unchanged.
+        const fileName = `${Date.now()}.${fileExt}`;
+        const filePath = `${bookingId}/${fileName}`;
+        publicUrl = await uploadImageToStorage(
+          'chat-media',
+          filePath,
+          uri,
+          mimeType
+        );
+      }
       console.log('[ChatUpload] publicUrl returned:', publicUrl);
 
+      const imagePayload: Record<string, unknown> = {
+        booking_id: bookingId,
+        sender_id: user.id,
+        receiver_id: otherUserId,
+        content: null,
+        image_url: publicUrl,
+        message_type: 'image',
+      };
+      if (clientKey) imagePayload.client_key = clientKey;
       const { data: insertData, error: insertError } = await supabase
         .from('messages')
-        .insert({
-          booking_id: bookingId,
-          sender_id: user.id,
-          receiver_id: otherUserId,
-          content: null,
-          image_url: publicUrl,
-          message_type: 'image',
-        })
+        .insert(imagePayload)
         .select('id, booking_id, sender_id, receiver_id, content, image_url, message_type, is_read, created_at')
         .single();
 
       console.log('[ChatUpload] insert error:', insertError?.message ?? 'none');
       console.log('[ChatUpload] insertData image_url:', (insertData as any)?.image_url);
       if (insertError) throw insertError;
+      imageSendRef.current = null;
 
       setMessages((prev) =>
         prev.map((m) => (m.id === tempId ? { ...insertData, sender: m.sender } : m))

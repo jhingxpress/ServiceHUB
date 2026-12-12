@@ -9,11 +9,11 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp, useNavigation, useRoute } from '@react-navigation/native';
 import { useFocusEffect } from '@react-navigation/native';
-import { format } from 'date-fns';
+import { format } from 'date-fns/format';
 import { supabase } from '../../lib/supabase';
 import { useAuthStore } from '../../stores/authStore';
 import { Booking } from '../../types';
@@ -236,14 +236,14 @@ export default function BookingDetailScreen() {
             <Ionicons name="calendar-outline" size={16} color={COLORS.textSecondary} />
             <Text style={styles.infoLabel}>Date</Text>
             <Text style={styles.infoValue}>
-              {format(new Date(booking.scheduled_date), 'EEEE, MMM d, yyyy')}
+              {booking.scheduled_date ? format(new Date(booking.scheduled_date), 'EEEE, MMM d, yyyy') : '—'}
             </Text>
           </View>
           <View style={styles.infoRow}>
             <Ionicons name="time-outline" size={16} color={COLORS.textSecondary} />
             <Text style={styles.infoLabel}>Time</Text>
             <Text style={styles.infoValue}>
-              {format(new Date(`1970-01-01T${booking.scheduled_time}`), 'h:mm a')}
+              {booking.scheduled_time ? format(new Date(`1970-01-01T${booking.scheduled_time}`), 'h:mm a') : '—'}
             </Text>
           </View>
           <View style={styles.infoRow}>

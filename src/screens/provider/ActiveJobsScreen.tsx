@@ -10,10 +10,10 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { format } from 'date-fns';
+import { format } from 'date-fns/format';
 import { supabase } from '../../lib/supabase';
 import { useAuthStore } from '../../stores/authStore';
 import { Booking } from '../../types';
@@ -122,7 +122,7 @@ export default function ActiveJobsScreen() {
             <View style={styles.detailItem}>
               <Ionicons name="calendar-outline" size={14} color={COLORS.textLight} />
               <Text style={styles.detailText}>
-                {format(new Date(item.scheduled_date), 'EEE, MMM d')} at {item.scheduled_time?.slice(0, 5)}
+                {item.scheduled_date ? `${format(new Date(item.scheduled_date), 'EEE, MMM d')} at ${item.scheduled_time?.slice(0, 5) ?? ''}` : '—'}
               </Text>
             </View>
             <View style={styles.detailItem}>
