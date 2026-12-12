@@ -758,17 +758,38 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
     // the chat_message notification rides in the same transaction. Same
     // chat-open gate as POST /v1/bookings/:id/messages — a thread is closed
     // until a provider is engaged (pending/rejected bookings can't chat).
+    // Same client_key contract as the dedicated endpoint: a retried send
+    // after a lost response replays the original row, a reused key with a
+    // changed payload is a 409, and the notification can never double-send.
     const b = await loadChatBooking(body.booking_id, req.user, reply);
     if (!b) return;
     const receiver = req.user.sub === b.customer_id ? b.provider_id : b.customer_id;
+    const content = body.content || '';
+    const msgType = body.message_type || 'text';
+    const imageUrl = body.image_url || null;
+    const clientKey = typeof body.client_key === 'string' && body.client_key
+      ? body.client_key.slice(0, 128) : null;
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       const { rows: [m] } = await client.query(
-        `INSERT INTO messages(booking_id,sender_id,receiver_id,content,message_type,image_url)
-         VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
-        [b.id, req.user.sub, receiver, body.content || '',
-         body.message_type || 'text', body.image_url || null]);
+        `INSERT INTO messages(booking_id,sender_id,receiver_id,content,message_type,image_url,client_key)
+         VALUES($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT (booking_id,sender_id,client_key) WHERE client_key IS NOT NULL DO NOTHING
+         RETURNING *`,
+        [b.id, req.user.sub, receiver, content, msgType, imageUrl, clientKey]);
+      if (!m) {
+        // Lost the insert race or the response — replay the committed row.
+        const { rows: [existing] } = await client.query(
+          'SELECT * FROM messages WHERE booking_id=$1 AND sender_id=$2 AND client_key=$3',
+          [b.id, req.user.sub, clientKey]);
+        await client.query('COMMIT');
+        if (!existing) return reply.code(409).send({ error: 'client_key already in use' });
+        if ((existing.content || '') !== content || existing.message_type !== msgType
+            || (existing.image_url || null) !== imageUrl)
+          return reply.code(409).send({ error: 'client_key reused with different content' });
+        return reply.code(200).send({ rows: [existing] });
+      }
       await client.query(
         `INSERT INTO notifications(user_id,booking_id,type,title,body)
          VALUES($1,$2,'chat_message',$3,$4)`,

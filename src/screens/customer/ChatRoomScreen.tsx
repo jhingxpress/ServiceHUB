@@ -23,6 +23,7 @@ import * as ImagePicker from 'expo-image-picker';
 import ImageView from 'react-native-image-viewing';
 import { supabase, isApiBackend } from '../../lib/supabase';
 import { validateImagePickerAsset } from '../../utils/fileValidation';
+import { newClientKey } from '../../utils/clientKey';
 import { uploadImageToStorage } from '../../utils/storageUpload';
 import { useAuthStore } from '../../stores/authStore';
 import { COLORS, FONTS, SPACING, BORDER_RADIUS } from '../../constants/theme';
@@ -59,6 +60,13 @@ export default function ChatRoomScreen() {
   const { user } = useAuthStore();
   const flatListRef = useRef<FlatList>(null);
   const channelRef = useRef<any>(null);
+  // One idempotency key per intentional send (VPS backend only — hosted
+  // Supabase's messages table has no client_key column). Bound to the
+  // payload so a failed send that is retried verbatim replays the original
+  // row instead of duplicating; cleared on success so a deliberate repeat
+  // of the same text/image is a new message. Edited payloads re-mint.
+  const textSendRef = useRef<{ key: string; sig: string } | null>(null);
+  const imageSendRef = useRef<{ key: string; sig: string } | null>(null);
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [text, setText] = useState('');
@@ -239,13 +247,19 @@ export default function ChatRoomScreen() {
     setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 50);
 
     setSending(true);
-    const payload = {
+    const payload: Record<string, unknown> = {
       booking_id: bookingId,
       sender_id: user.id,
       receiver_id: otherUserId,
       content,
       message_type: 'text',
     };
+    if (isApiBackend) {
+      const sig = JSON.stringify({ c: content });
+      if (textSendRef.current?.sig !== sig)
+        textSendRef.current = { key: newClientKey(), sig };
+      payload.client_key = textSendRef.current!.key;
+    }
     const { data, error } = await supabase
       .from('messages')
       .insert(payload)
@@ -254,9 +268,11 @@ export default function ChatRoomScreen() {
 
     if (error) {
       setText(content);
-      // Revert optimistic message
+      // Revert optimistic message; the key stays bound to this content, so
+      // a retry replays the committed row instead of duplicating it.
       setMessages((prev) => prev.filter((m) => m.id !== optimisticMsg.id));
     } else if (data) {
+      textSendRef.current = null;
       // Replace optimistic with real message
       setMessages((prev) => prev.map((m) => (m.id === optimisticMsg.id ? (data as Message) : m)));
     }
@@ -370,22 +386,32 @@ export default function ChatRoomScreen() {
       );
       console.log('[ChatUpload] publicUrl returned:', publicUrl);
 
+      const imagePayload: Record<string, unknown> = {
+        booking_id: bookingId,
+        sender_id: user.id,
+        receiver_id: otherUserId,
+        content: null,
+        image_url: publicUrl,
+        message_type: 'image',
+      };
+      if (isApiBackend) {
+        // Key bound to the picked asset — re-picking the same image after a
+        // failed send is a retry, a deliberate new pick is a new message.
+        const sig = JSON.stringify({ i: uri });
+        if (imageSendRef.current?.sig !== sig)
+          imageSendRef.current = { key: newClientKey(), sig };
+        imagePayload.client_key = imageSendRef.current!.key;
+      }
       const { data: insertData, error: insertError } = await supabase
         .from('messages')
-        .insert({
-          booking_id: bookingId,
-          sender_id: user.id,
-          receiver_id: otherUserId,
-          content: null,
-          image_url: publicUrl,
-          message_type: 'image',
-        })
+        .insert(imagePayload)
         .select('id, booking_id, sender_id, receiver_id, content, image_url, message_type, is_read, created_at')
         .single();
 
       console.log('[ChatUpload] insert error:', insertError?.message ?? 'none');
       console.log('[ChatUpload] insertData image_url:', (insertData as any)?.image_url);
       if (insertError) throw insertError;
+      imageSendRef.current = null;
 
       setMessages((prev) =>
         prev.map((m) => (m.id === tempId ? { ...insertData, sender: m.sender } : m))

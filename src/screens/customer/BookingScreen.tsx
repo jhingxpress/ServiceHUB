@@ -24,6 +24,7 @@ import { RouteProp, useNavigation, useRoute } from '@react-navigation/native';
 import { format } from 'date-fns/format';
 import { supabase, isApiBackend } from '../../lib/supabase';
 import { validateImagePickerAsset } from '../../utils/fileValidation';
+import { newClientKey } from '../../utils/clientKey';
 import { useAuthStore } from '../../stores/authStore';
 import { COLORS, FONTS, SPACING, BORDER_RADIUS, SHADOWS } from '../../constants/theme';
 import Button from '../../components/ui/Button';
@@ -43,12 +44,6 @@ interface SavedLocation {
   latitude: number;
   longitude: number;
   is_default: boolean;
-}
-
-function newClientKey(): string {
-  const c = (globalThis as any).crypto;
-  if (c?.randomUUID) return c.randomUUID();
-  return `ck-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 function getSavedLocIcon(name: string): React.ComponentProps<typeof Ionicons>['name'] {

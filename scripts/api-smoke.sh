@@ -239,6 +239,36 @@ ck "rejected booking chat -> 403" "$(curl -s -o /dev/null -w '%{http_code}' $B/v
 # same CHAT_STATUSES gate the dedicated endpoint enforces.
 ck "REST message on pending booking -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$NB2ID\",\"receiver_id\":\"$PROV\",\"content\":\"x\",\"message_type\":\"text\"}")" 403
 ck "REST message on accepted booking -> 201" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":\"smoke chat gate\",\"message_type\":\"text\"}")" 201
+# client_key dedupe on REST messages — the app's actual send path. A
+# committed send whose response is lost replays the original row; a reused
+# key with a changed payload conflicts; a different key intentionally
+# creates a separate message; concurrent retries collapse to one message
+# and one chat_message notification (both live in the same transaction).
+MCK="smoke-mck-$RANDOM"
+MCK_BODY="{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":\"rest mck hello\",\"message_type\":\"text\",\"client_key\":\"$MCK\"}"
+RM=$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$MCK_BODY")
+RMID=$(echo "$RM" | J "['rows'][0]['id']")
+ck "REST msg client_key insert -> id" "$([ -n "$RMID" ] && [ "$RMID" != None ] && echo yes)" yes
+RM_REPLAY=$(curl -s -w '\n%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$MCK_BODY")
+ck "REST msg replay same id" "$(echo "$RM_REPLAY" | head -1 | J "['rows'][0]['id']")" "$RMID"
+ck "REST msg replay is 200" "$(echo "$RM_REPLAY" | tail -1)" 200
+ck "REST msg replay did not re-notify" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n.get('type')=='chat_message' and 'rest mck hello' in (n.get('body') or '')))")" 1
+ck "REST msg same key diff content -> 409" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":\"rest mck changed\",\"message_type\":\"text\",\"client_key\":\"$MCK\"}")" 409
+ck "REST msg new key same text -> separate row" "$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":\"rest mck hello\",\"message_type\":\"text\",\"client_key\":\"$MCK-b\"}" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['rows'][0]['id'] != '$RMID')")" True
+# Concurrent identical retries — ON CONFLICT serializes racers; exactly one
+# insert commits, the rest replay the same row, one notification total.
+MCKR="smoke-mckr-$RANDOM"
+for i in 1 2 3 4; do
+  curl -s -o "$IDEM_DIR/m$i.json" -w '%{http_code}' -X POST $B/v1/rest/messages \
+    -H "Authorization: Bearer $AT1" -H 'content-type: application/json' \
+    -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":\"rest mck race\",\"message_type\":\"text\",\"client_key\":\"$MCKR\"}" \
+    > "$IDEM_DIR/m$i.code" &
+done
+wait
+ck "REST msg race: all replays same id" "$(for i in 1 2 3 4; do J "['rows'][0]['id']" < "$IDEM_DIR/m$i.json"; done | sort -u | wc -l | tr -d ' ')" 1
+ck "REST msg race: exactly one 201" "$(for i in 1 2 3 4; do cat "$IDEM_DIR/m$i.code"; echo; done | grep -c '^201$')" 1
+ck "REST msg race: one message row" "$(curl -s $B/v1/bookings/$RBID/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for m in d['messages'] if m.get('content')=='rest mck race'))")" 1
+ck "REST msg race: one notification" "$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n.get('type')=='chat_message' and 'rest mck race' in (n.get('body') or '')))")" 1
 
 P "booking-status race"
 # The transition legality check lives inside the UPDATE's WHERE — under a
