@@ -67,6 +67,13 @@ export function RecaptchaProvider({ children }: { children: React.ReactNode }) {
 
   const execute = useCallback((action: RecaptchaAction): Promise<string> => {
     return new Promise((resolve, reject) => {
+      // Self-hosted backend (web preview): the API does not verify a
+      // captcha in this slice; return a staging bypass token. reCAPTCHA
+      // verification returns before any public listener is exposed.
+      if (process.env.EXPO_PUBLIC_API_BASE) {
+        resolve('selfhosted-staging');
+        return;
+      }
       if (!RECAPTCHA_SITE_KEY) {
         reject(new Error('EXPO_PUBLIC_RECAPTCHA_SITE_KEY is not configured'));
         return;
@@ -108,9 +115,16 @@ export function RecaptchaProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  // On the self-hosted backend the captcha is bypassed (see execute() above)
+  // and this hidden WebView is dead weight — worse, its live compositor
+  // surface keeps the window from ever going idle, which breaks UI
+  // automation (uiautomator dump timeouts) on that build.
+  const showWebView = !process.env.EXPO_PUBLIC_API_BASE;
+
   return (
     <RecaptchaContext.Provider value={{ execute }}>
       {children}
+      {showWebView && (
       <View style={{ height: 1, width: 1, opacity: 0, position: 'absolute' }}>
         <WebView
           ref={webViewRef}
@@ -124,6 +138,7 @@ export function RecaptchaProvider({ children }: { children: React.ReactNode }) {
           style={{ backgroundColor: 'transparent' }}
         />
       </View>
+      )}
     </RecaptchaContext.Provider>
   );
 }

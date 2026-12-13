@@ -10,10 +10,10 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { format } from 'date-fns';
+import { format } from 'date-fns/format';
 import { supabase } from '../../lib/supabase';
 import { useAuthStore } from '../../stores/authStore';
 import { Booking, BookingStatus } from '../../types';
@@ -165,7 +165,7 @@ export default function BookingRequestsScreen() {
             <Text style={styles.serviceName} numberOfLines={1}>{item.service?.name ?? 'Service'}</Text>
             <View style={styles.metaRow}>
               <Ionicons name="calendar-outline" size={12} color={COLORS.textLight} />
-              <Text style={styles.metaText}>{format(new Date(item.scheduled_date), 'MMM d')} at {item.scheduled_time?.slice(0, 5)}</Text>
+              <Text style={styles.metaText}>{item.scheduled_date ? `${format(new Date(item.scheduled_date), 'MMM d')} at ${item.scheduled_time?.slice(0, 5) ?? ''}` : '—'}</Text>
               <Ionicons name="location-outline" size={12} color={COLORS.textLight} />
               <Text style={styles.metaText} numberOfLines={1}>{item.location}</Text>
             </View>

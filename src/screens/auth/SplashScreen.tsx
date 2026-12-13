@@ -8,7 +8,7 @@ import {
   Dimensions,
 } from 'react-native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { AuthStackParamList } from '../../navigation/types';
 import { COLORS, FONTS, SPACING, SHADOWS } from '../../constants/theme';
 

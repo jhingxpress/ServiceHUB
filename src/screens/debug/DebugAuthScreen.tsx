@@ -8,7 +8,7 @@ import {
   SafeAreaView,
   Share,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { useAuthStore } from '../../stores/authStore';
 import { debugLogger, DebugLogEntry } from '../../services/debugLogger';
 import { COLORS } from '../../constants/theme';

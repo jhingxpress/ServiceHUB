@@ -9,9 +9,9 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { format } from 'date-fns';
+import { format } from 'date-fns/format';
 import { AdminStackParamList } from '../../navigation/types';
 import { supabase } from '../../lib/supabase';
 import { adminSuspendProvider, adminBanUser, adminActivateUser } from '../../services/moderationService';

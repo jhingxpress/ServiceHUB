@@ -8,10 +8,10 @@ import {
   RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { format } from 'date-fns';
+import { format } from 'date-fns/format';
 import { supabase } from '../../lib/supabase';
 import { useAuthStore } from '../../stores/authStore';
 import { Booking, BookingStatus } from '../../types';
@@ -98,7 +98,7 @@ export default function BookingHistoryScreen() {
             <View style={styles.metaRow}>
               <Ionicons name="calendar-outline" size={12} color={COLORS.textLight} />
               <Text style={styles.dateText}>
-                {format(new Date(item.scheduled_date), 'MMM d, yyyy')}
+                {item.scheduled_date ? format(new Date(item.scheduled_date), 'MMM d, yyyy') : '—'}
               </Text>
               {item.total_amount != null && item.total_amount > 0 && (
                 <>

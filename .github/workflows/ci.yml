@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-build-gate:
+    # No deployment secrets: these steps must pass on forked/contributed PRs.
+    runs-on: ubuntu-latest
+    env:
+      # Browser-visible anon credentials only (EXPO_PUBLIC_* is shipped in
+      # the bundle). Same values as .env.example; the publishable key is
+      # not a secret.
+      EXPO_PUBLIC_SUPABASE_URL: https://tnxepxdgqaikmnoyubyn.supabase.co
+      EXPO_PUBLIC_SUPABASE_ANON_KEY: sb_publishable_93c6aHq3t9pc5HPDVTa95A_VvXYrJrY
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: install (committed lockfile)
+        run: npm ci
+      - name: typecheck
+        run: npm run typecheck
+      - name: web export gate
+        run: npx expo export --platform web
+      - name: verify export artifact
+        run: |
+          test -f dist/index.html
+          test -d dist/assets || test -d dist/_expo

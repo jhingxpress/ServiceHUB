@@ -10,7 +10,7 @@ import {
 } from 'react-native';
 import ImageViewerModal from '../../components/ui/ImageViewerModal';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp, useNavigation, useRoute } from '@react-navigation/native';
 import { supabase } from '../../lib/supabase';

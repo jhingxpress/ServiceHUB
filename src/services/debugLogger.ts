@@ -39,8 +39,8 @@ class DebugLogger {
     this.persist();
     this.notifyListeners();
 
-    // Also log to console for adb fallback
-    console.log(`[DEBUG] ${entry.timestamp} ${event}`, data);
+    // Console fallback — dev-only; production builds stay quiet.
+    if (process.env.NODE_ENV !== 'production') console.log(`[DEBUG] ${entry.timestamp} ${event}`, data);
   }
 
   private async persist() {

@@ -1,0 +1,77 @@
+# Reference copy of the VPS deployment at /opt/servicehub/compose.yaml.
+# servicehub-deploy (root-owned wrapper) writes SERVICEHUB_WEB_IMAGE and
+# SERVICEHUB_API_IMAGE to /opt/servicehub/image.env per release.
+# db.env / api.env are generated once on the VPS (root-owned, mode 600);
+# they never transit the repo or GitHub secrets.
+name: servicehub
+
+services:
+  web:
+    image: ${SERVICEHUB_WEB_IMAGE:?set in /opt/servicehub/image.env}
+    container_name: servicehub-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8080"   # loopback-only; private access via SSH tunnel
+      - "8443:8443"             # HTTPS preview (opens to the app Login screen)
+    volumes:
+      # Separate certbot lineage for the IP cert (LE shortlived profile).
+      # Read-only; renewal deploy-hook reloads this container's nginx.
+      - /etc/letsencrypt/live/servicehub-ip:/etc/letsencrypt/live/servicehub-ip:ro
+      - /etc/letsencrypt/archive/servicehub-ip:/etc/letsencrypt/archive/servicehub-ip:ro
+    networks: [servicehub]
+    deploy:
+      resources:
+        limits: { memory: 256m, cpus: '0.5' }
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "3" }
+
+  api:
+    image: ${SERVICEHUB_API_IMAGE:?set in /opt/servicehub/image.env}
+    container_name: servicehub-api
+    restart: unless-stopped
+    env_file: [/opt/servicehub/api.env]
+    ports:
+      - "127.0.0.1:8091:8080"   # loopback-only; reached via SSH tunnel
+    volumes: [servicehub-uploads:/var/lib/servicehub-uploads]
+    networks: [servicehub]
+    depends_on:
+      db: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { memory: 384m, cpus: '0.5' }
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "3" }
+
+  db:
+    image: postgres:16-alpine
+    container_name: servicehub-db
+    restart: unless-stopped
+    env_file: [/opt/servicehub/db.env]
+    volumes:
+      - servicehub-pgdata:/var/lib/postgresql/data
+    # No published ports: reachable only on the servicehub network.
+    networks: [servicehub]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U servicehub -d servicehub"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    deploy:
+      resources:
+        limits: { memory: 512m, cpus: '0.75' }
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "3" }
+
+networks:
+  servicehub:
+    name: servicehub
+
+volumes:
+  servicehub-pgdata:
+    name: servicehub-pgdata
+  servicehub-uploads:
+    name: servicehub-uploads

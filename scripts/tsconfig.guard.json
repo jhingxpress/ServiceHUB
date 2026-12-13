@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "target": "es2020",
+    "strict": false,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "react-native": ["rn-stub.ts"]
+    }
+  },
+  "include": ["patch-guard.test.ts", "rn-stub.ts", "../src/lib/patchGuard.ts", "../src/lib/apiFacade.ts"]
+}

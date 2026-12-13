@@ -5,9 +5,10 @@ import {
   Modal, Dimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { format, parseISO } from 'date-fns';
+import { format } from 'date-fns/format';
+import { parseISO } from 'date-fns/parseISO';
 import { AdminStackParamList } from '../../navigation/types';
 import { supabase } from '../../lib/supabase';
 import { PlatformFee, PlatformFeeStatus } from '../../types';

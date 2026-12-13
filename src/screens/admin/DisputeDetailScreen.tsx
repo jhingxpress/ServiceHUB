@@ -11,9 +11,9 @@ import {
   Image,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { format } from 'date-fns';
+import { format } from 'date-fns/format';
 import ImageView from 'react-native-image-viewing';
 import { supabase } from '../../lib/supabase';
 import { useAuthStore } from '../../stores/authStore';
