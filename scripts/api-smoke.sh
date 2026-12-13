@@ -328,6 +328,46 @@ ck "stored ref normalized to bound photo" "$(curl -s $B/v1/rest/messages -H "Aut
 # A same-key retry carrying the RAW duplicate URL must still replay the
 # normalized row — the contract compares canonical references.
 ck "normalized-ref retry replays -> 200" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$RPID?k=$RKEY\",\"client_key\":\"$IMCK-r\"}")" 200
+
+# ── Shared-photo case: s.png's bytes live on $RBID as a declared booking
+# photo (UID2, via photo_urls) — sending the identical bytes into the
+# chat must mint a SEPARATE kind='chat' row, never re-point the message
+# at (or reclassify) the booking row, so the booking photo's capability
+# access survives untouched.
+SHP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/s.png")
+SHPID=$(echo "$SHP" | J "['photo']['id']"); SHKEY=$(echo "$SHP" | J "['photo']['access_key']")
+ck "shared bytes -> fresh unlinked row" "$([ -n "$SHPID" ] && [ "$SHPID" != None ] && [ "$SHPID" != "$UID2" ] && [ "$SHPID" != "$PID" ] && echo yes)" yes
+SPK="smoke-spk-$RANDOM"
+ck "shared-bytes image msg -> id" "$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$SHPID?k=$SHKEY\",\"client_key\":\"$SPK\"}" | J "['rows'][0]['id']" | python3 -c "import sys,uuid;u=sys.stdin.read().strip();print('ok' if u and u!='None' else 'bad')")" ok
+# The stored chat ref keeps pointing at its OWN (chat-kind) row — the two
+# references resolve to different photo rows for identical bytes.
+ck "chat ref is its own row, not the booking row" "$(curl -s $B/v1/rest/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print([ (m.get('image_url') or '') for m in d['rows'] if m.get('client_key')=='$SPK'][0])" | grep -c "/v1/photos/$SHPID")" 1
+# The booking photo's capability URL is untouched — THE regression check.
+ck "shared booking photo: ?k= still 200" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/photos/$UID2?k=$UKEY")" 200
+# The chat copy is participant-only.
+ck "shared chat row: ?k= alone -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/photos/$SHPID?k=$SHKEY")" 404
+ck "shared chat row: participant -> 200" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$SHPID -H "Authorization: Bearer $AT2")" 200
+ck "shared chat row: stranger -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$SHPID -H "Authorization: Bearer $AT3")" 404
+# The booking photo list carries booking rows only — chat bindings don't
+# pollute it or the 8-photo quota.
+ck "photo list excludes chat rows" "$(curl -s $B/v1/bookings/$RBID/photos -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);ids=[p['id'] for p in d['photos']];print('$UID2' in ids and '$SHPID' not in ids and '$CPID' not in ids and '$RPID' not in ids)")" True
+# A send carrying the BOOKING-row URL (pre-migration clients, photo_urls
+# echoes) normalizes onto the chat row — the same-key replay contract
+# holds across normalization.
+ck "booking-row ref same-key retry -> 200 replay" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$UID2?k=$UKEY\",\"client_key\":\"$SPK\"}")" 200
+SPK2="smoke-spk2-$RANDOM"
+SP2=$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$UID2?k=$UKEY\",\"client_key\":\"$SPK2\"}")
+ck "booking-row ref new key -> resolves to chat row" "$(echo "$SP2" | python3 -c "import sys,json;d=json.load(sys.stdin);u=(d['rows'][0].get('image_url') or '');print('/v1/photos/$SHPID' in u)")" True
+# Twin MINT path: $BID's booking photo PID has no chat twin yet — a
+# message referencing the booking-row URL mints one (distinct id, the
+# booking row keeps kind='booking' and stays fetchable).
+MN=$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$BID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$PID\",\"client_key\":\"smoke-mint-$RANDOM\"}")
+MNURL=$(echo "$MN" | J "['rows'][0]['image_url']")
+MNID=$(echo "$MNURL" | grep -oE '/v1/photos/[0-9a-f-]{36}' | head -1 | sed 's|/v1/photos/||')
+ck "booking-row ref mints chat twin" "$([ -n "$MNID" ] && [ "$MNID" != None ] && [ "$MNID" != "$PID" ] && echo yes)" yes
+ck "minted twin: participant -> 200" "$(curl -s -o /dev/null -w '%{http_code}' "$MNURL" -H "Authorization: Bearer $AT2")" 200
+ck "minted twin: stranger -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$MNURL" -H "Authorization: Bearer $AT3")" 404
+ck "twin source photo: participant -> 200" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$PID -H "Authorization: Bearer $AT2")" 200
 ck "normalized-ref retry stays one row" "$(curl -s $B/v1/rest/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for m in d['rows'] if m.get('client_key')=='$IMCK-r'))")" 1
 # Two intentional sends of identical bytes racing each other: both are
 # real messages (distinct keys), one attachment binds, the other

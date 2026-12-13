@@ -333,7 +333,8 @@ export default function ProviderBookingDetailScreen() {
             <Text style={styles.cardTitle}>Photos</Text>
             <View style={styles.photoRow}>
               {photos.map((url, i) => (
-                <Image key={i} source={{ uri: url }} style={styles.photoThumb} resizeMode="cover" />
+                <Image key={i} source={{ uri: url }} style={styles.photoThumb} resizeMode="cover"
+                  onLoad={() => console.log('[BookingDetail][IMG] photo loaded:', url)} />
               ))}
             </View>
           </View>

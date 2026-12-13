@@ -10,6 +10,7 @@ Stages: LAUNCH -> SIGNIN -> DASHBOARD -> SAVED_LOCS_CREATE -> SAVED_LOCS_EDIT
 A stage marked FAIL stops the run (exit 1); evidence is uploaded either way.
 """
 import datetime
+import hashlib
 import json
 import os
 import random
@@ -328,9 +329,11 @@ def api_session(email=None, password=None):
         return None, None
 
 
-def api_create_booking(tok, provider_id):
+def api_create_booking(tok, provider_id, photo_url=None):
     """Setup only: create a pending booking assigned to provider_id so the
-    provider UI flow has a request to work. Returns (booking_id, address)."""
+    provider UI flow has a request to work. photo_url attaches a declared
+    booking photo (the exact photo_urls contract BookingScreen writes).
+    Returns (booking_id, address)."""
     base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
     if not tok or not provider_id:
         return None, None
@@ -346,6 +349,7 @@ def api_create_booking(tok, provider_id):
                 'notes': 'e2e provider flow', 'client_key': key,
                 'scheduled_date': tomorrow, 'scheduled_time': '10:00',
                 'total_amount': 150,
+                'photo_urls': [photo_url] if photo_url else None,
             }).encode(),
             headers={'Content-Type': 'application/json',
                      'Authorization': f'Bearer {tok}'},
@@ -437,6 +441,77 @@ def api_notifications(tok):
     except Exception as e:
         note(f'api notifications failed: {str(e)[:120]}')
         return []
+
+
+def api_get_json(tok, path):
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    req = urllib.request.Request(
+        f'{base}{path}', headers={'Authorization': f'Bearer {tok}'})
+    return json.loads(urllib.request.urlopen(req, timeout=30).read())
+
+
+def api_fetch_bytes(url, tok=None):
+    """GET a photo URL; returns (http_status, body_bytes)."""
+    req = urllib.request.Request(url)
+    if tok:
+        req.add_header('Authorization', f'Bearer {tok}')
+    try:
+        return 200, urllib.request.urlopen(req, timeout=30).read()
+    except urllib.error.HTTPError as e:
+        return e.code, b''
+    except Exception:
+        return 0, b''
+
+
+def api_upload_bytes(tok, data, ctype='image/png'):
+    """POST /v1/uploads (raw body) -> (photo_id, capability_url)."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/uploads', data=data, method='POST',
+            headers={'Content-Type': ctype,
+                     'Authorization': f'Bearer {tok}'})
+        p = json.loads(urllib.request.urlopen(req, timeout=30).read()) \
+            .get('photo') or {}
+        if p.get('id') and p.get('access_key'):
+            return p['id'], f"{base}/v1/photos/{p['id']}?k={p['access_key']}"
+    except Exception as e:
+        note(f'api upload failed: {str(e)[:120]}')
+    return None, None
+
+
+def api_latest_photo_ref(tok):
+    """The newest booking row's first photo_urls entry (the booking the
+    UI form just created with the attached image)."""
+    try:
+        rows = api_get_json(tok, '/v1/rest/bookings').get('rows', [])
+        rows = [r for r in rows if r.get('photo_urls')]
+        rows.sort(key=lambda r: r.get('created_at') or '', reverse=True)
+        if rows:
+            return (rows[0].get('photo_urls') or [None])[0]
+    except Exception as e:
+        note(f'api photo ref failed: {str(e)[:120]}')
+    return None
+
+
+def api_send_image(tok, booking_id, image_url, client_key):
+    """Setup/verify: REST image message with an explicit attachment ref —
+    used to drive the booking-row normalization path."""
+    base = os.environ.get('EXPO_PUBLIC_API_BASE', '').rstrip('/')
+    try:
+        req = urllib.request.Request(
+            f'{base}/v1/rest/messages',
+            data=json.dumps({
+                'booking_id': booking_id, 'content': None,
+                'message_type': 'image', 'image_url': image_url,
+                'client_key': client_key}).encode(),
+            headers={'Content-Type': 'application/json',
+                     'Authorization': f'Bearer {tok}'}, method='POST')
+        return json.loads(urllib.request.urlopen(req, timeout=30).read())
+    except urllib.error.HTTPError as e:
+        return {'_http': e.code}
+    except Exception as e:
+        return {'_err': str(e)[:120]}
 
 
 def ensure_chat_room(thread_marker):
@@ -727,50 +802,53 @@ def tap_attach_button():
     return False
 
 
-def pick_gallery_photo(timeout_s=90):
-    """Drive the 'Send Photo' flow: attach icon -> Alert 'Gallery' ->
-    Android photo picker -> first thumbnail -> uCrop confirm. Returns
-    True once the picker/cropper sequence is done (upload continues in
-    the app afterwards)."""
+def pick_gallery_photo(timeout_s=90, expect_alert=True, expect_crop=True,
+                       multi_select=False):
+    """Drive a photo pick: (chat) attach icon -> Alert 'Gallery', or
+    (booking form) the caller taps 'Add Photo' first and the picker opens
+    directly. Then Android photo picker -> first thumbnail -> optional
+    multi-select confirm -> optional uCrop confirm. Returns True once the
+    picker/cropper sequence is done (upload continues in the app)."""
     def alert_up():
         return find_node(lambda t, d, c: 'gallery' in t.lower()
                          or 'camera' in t.lower())
 
-    alert_ok = False
-    for attempt in range(4):
-        if not tap_attach_button():
-            note(f'attach tap{attempt + 1}: no icon found')
-        # Alternate a plain tap with a longer swipe-press — a fast
-        # synthetic tap can miss RN's responder negotiation on some
-        # touchables.
-        for _ in range(4):
-            time.sleep(1.5)
-            ui_dump()
-            if alert_up():
-                alert_ok = True
+    if expect_alert:
+        alert_ok = False
+        for attempt in range(4):
+            if not tap_attach_button():
+                note(f'attach tap{attempt + 1}: no icon found')
+            # Alternate a plain tap with a longer swipe-press — a fast
+            # synthetic tap can miss RN's responder negotiation on some
+            # touchables.
+            for _ in range(4):
+                time.sleep(1.5)
+                ui_dump()
+                if alert_up():
+                    alert_ok = True
+                    break
+            if alert_ok:
                 break
-        if alert_ok:
-            break
-        note(f'attach attempt {attempt + 1}: no alert '
-             f'(texts={visible_texts(8)})')
-        # retry with a slow press near the button's right edge — the
-        # glyph center sits inside the gesture-nav back-swipe zone.
-        g = attach_glyph_center()
-        if g:
-            gx = min(g[0] + 55, 150)
-            sh('adb', 'shell', 'input', 'swipe', str(gx), str(g[1]),
-               str(gx), str(g[1]), '250', check=False)
-            note(f'attach slow-press at {gx},{g[1]}')
-    if not alert_ok:
-        snap('attach-no-alert'); dump_logcat()
-        fail('Send Photo alert did not appear')
-    if not tap_node(lambda t, d, c: t.strip().lower() == 'gallery',
-                    'Gallery option', 15):
-        snap('attach-no-gallery'); dump_logcat()
-        fail('Gallery option not tappable')
-    grant_dialogs()
-    time.sleep(2)
-    grant_dialogs()
+            note(f'attach attempt {attempt + 1}: no alert '
+                 f'(texts={visible_texts(8)})')
+            # retry with a slow press near the button's right edge — the
+            # glyph center sits inside the gesture-nav back-swipe zone.
+            g = attach_glyph_center()
+            if g:
+                gx = min(g[0] + 55, 150)
+                sh('adb', 'shell', 'input', 'swipe', str(gx), str(g[1]),
+                   str(gx), str(g[1]), '250', check=False)
+                note(f'attach slow-press at {gx},{g[1]}')
+        if not alert_ok:
+            snap('attach-no-alert'); dump_logcat()
+            fail('Send Photo alert did not appear')
+        if not tap_node(lambda t, d, c: t.strip().lower() == 'gallery',
+                        'Gallery option', 15):
+            snap('attach-no-gallery'); dump_logcat()
+            fail('Gallery option not tappable')
+        grant_dialogs()
+        time.sleep(2)
+        grant_dialogs()
     # Media picker: thumbnails are ImageView nodes (clickable) regardless
     # of which picker activity the device resolves to. Poll until the
     # pushed image shows up.
@@ -808,6 +886,18 @@ def pick_gallery_photo(timeout_s=90):
     if not picked:
         snap('gallery-empty'); dump_logcat()
         fail('photo picker showed no thumbnails')
+    # Multi-select pickers (booking form) need an explicit confirm — the
+    # selected thumb just gets a checkmark otherwise.
+    if multi_select:
+        time.sleep(1.5)
+        for label in ('add', 'done', 'select', 'ok'):
+            if tap_node(lambda t, d, c: t.strip().lower() == label
+                        and c == 'true', label, 4, quiet=True):
+                note(f'multi-select confirmed via "{label}"')
+                break
+    if not expect_crop:
+        time.sleep(2)
+        return True
     # allowsEditing -> uCrop editor. Confirm buttons vary by version:
     # 'Crop' text, a check glyph, or 'Done'. Try text hits, else the
     # top-right icon.
@@ -1767,6 +1857,40 @@ def main():
             note(f'gps attempt {attempt + 1} ended: '
                  f'{visible_texts(10)} dismissed={DISMISSED[-2:]}')
     snap('06-gps')
+    # Shared-photo setup: attach the SAME synthetic image the chat stage
+    # later sends — via the booking form's own picker. The picked file is
+    # re-encoded by the app (quality 0.7), so downstream stages reuse the
+    # STORED bytes, not this raw file.
+    write_test_png('/tmp/e2e-shared.png')
+    sh('adb', 'push', '/tmp/e2e-shared.png', '/sdcard/Pictures/e2e-shared.png')
+    sh('adb', 'shell', 'am', 'broadcast', '-a',
+       'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d',
+       'file:///sdcard/Pictures/e2e-shared.png', check=False)
+    time.sleep(3)
+    for _ in range(8):
+        ui_dump()
+        if find_node(lambda t, d, c: t.strip().lower() == 'add photo'):
+            break
+        scroll_down(1)
+    ivs_before = count_imageviews()
+    if not tap_node(lambda t, d, c: t.strip().lower() == 'add photo',
+                    'Add Photo', 15):
+        snap('booking-no-addphoto'); dump_logcat()
+        fail('Add Photo control not found in the booking form')
+    pick_gallery_photo(expect_alert=False, expect_crop=False,
+                       multi_select=True)
+    photo_attached = False
+    for _ in range(8):
+        ui_dump()
+        if count_imageviews() > ivs_before and find_node(
+                lambda t, d, c: 'attach photos' in t.lower()):
+            photo_attached = True
+            break
+        time.sleep(2)
+    if not photo_attached:
+        snap('booking-photo-attach'); dump_logcat()
+        fail('picked photo did not render as a form thumbnail')
+    note('booking photo attached via form picker')
     note('BOOKING_FORM ok')
 
     STAGE = 'BOOKING_CONFIRM'
@@ -1885,7 +2009,22 @@ def main():
     if not ptok or not prov_uid:
         snap('prov-login'); dump_logcat()
         fail('provider api login failed — cannot seed the request')
-    bid, baddr = api_create_booking(_tok, prov_uid)
+    # Seed bid's booking photo with the BYTES the customer's form upload
+    # produced (re-encoded picker output) — fetch the stored row, then
+    # re-upload + photo_urls. The chat stage pushes the same source file,
+    # so the chat attachment shares these exact bytes.
+    shared_url = None
+    ref_url = api_latest_photo_ref(_tok)
+    if ref_url:
+        st, pdata = api_fetch_bytes(ref_url, tok=_tok)
+        if st == 200 and pdata:
+            upid, shared_url = api_upload_bytes(_tok, pdata)
+            note(f'shared photo bytes: {len(pdata)}B -> {str(upid)[:8]}')
+    if not shared_url:
+        snap('prov-seed-nophoto'); dump_logcat()
+        fail('could not derive the form-uploaded photo bytes — '
+             'photo_urls upload or claim broke')
+    bid, baddr = api_create_booking(_tok, prov_uid, photo_url=shared_url)
     if not bid:
         snap('prov-seed'); dump_logcat()
         fail('could not seed a pending booking for the provider')
@@ -1956,6 +2095,30 @@ def main():
             or 'booking detail' in t.lower(), 60):
         snap('prov-no-detail'); dump_logcat()
         fail('booking detail did not open from the request card')
+    if shared_url:
+        # The seeded booking photo must render — 'Photos' card + a loaded
+        # thumb, fetched over the ?k= capability (no Bearer on <Image>).
+        photo_card = False
+        for _ in range(6):
+            ui_dump()
+            if find_node(lambda t, d, c: t.strip().lower() == 'photos'):
+                photo_card = True
+                break
+            scroll_down(1)
+        if not photo_card:
+            snap('prov-no-photocard'); dump_logcat()
+            fail('provider detail lacks the Photos card')
+        loaded = False
+        for _ in range(10):
+            out = sh('adb', 'logcat', '-d', timeout=60, check=False)
+            if 'photo loaded' in out and '/v1/photos/' in out:
+                loaded = True
+                break
+            time.sleep(2)
+        if not loaded:
+            snap('prov-photo-noload'); dump_logcat()
+            fail('booking photo rendered but never loaded its bytes')
+        note('provider sees the seeded booking photo in detail')
     note('PROVIDER_REQUEST ok (detail opened, pending)')
 
     STAGE = 'PROVIDER_TRANSITIONS'
@@ -2162,14 +2325,14 @@ def main():
 
     STAGE = 'CHAT_IMAGE'
     # Customer sends a picked photo through the original UI: attach icon ->
-    # 'Send Photo' alert -> Gallery -> photo picker -> uCrop. A synthetic
-    # PNG is pushed into the gallery first (media scan registers it).
-    png_local = '/tmp/e2e-chat.png'
-    write_test_png(png_local)
-    sh('adb', 'push', png_local, '/sdcard/Pictures/e2e-chat.png')
+    # 'Send Photo' alert -> Gallery -> photo picker -> uCrop. The SAME
+    # synthetic image the booking form attached earlier — the picker's
+    # re-encode makes its bytes identical to the seeded booking photo's.
+    write_test_png('/tmp/e2e-shared.png')
+    sh('adb', 'push', '/tmp/e2e-shared.png', '/sdcard/Pictures/e2e-shared.png')
     sh('adb', 'shell', 'am', 'broadcast', '-a',
        'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d',
-       'file:///sdcard/Pictures/e2e-chat.png', check=False)
+       'file:///sdcard/Pictures/e2e-shared.png', check=False)
     time.sleep(3)
     if not ensure_chat_room('e2e'):
         snap('chat-img-room'); dump_logcat()
@@ -2218,6 +2381,70 @@ def main():
         snap('chat-img-badurl'); dump_logcat()
         fail(f'image_url not a VPS capability ref: '
              f'{[m.get("image_url") for m in img_msgs]}')
+    if shared_url:
+        # Shared-photo contract: the chat send of identical bytes must be
+        # a DIFFERENT photo row than the booking photo — chat refs are
+        # participant-Bearer only while the booking row keeps ?k=.
+        bstate, _ = api_booking_state(_tok, bid)
+        bp_url = ((bstate or {}).get('photo_urls') or [None])[0]
+        chat_url = img_msgs[-1].get('image_url') or ''
+        bp_pid = (re.search(r'/v1/photos/([0-9a-f-]{36})', bp_url or '')
+                  or [None]) and re.search(
+                      r'/v1/photos/([0-9a-f-]{36})', bp_url).group(1)
+        ch_pid = re.search(r'/v1/photos/([0-9a-f-]{36})', chat_url)
+        ch_pid = ch_pid.group(1) if ch_pid else None
+        if not bp_pid or not ch_pid:
+            snap('chat-shared-nopid'); dump_logcat()
+            fail(f'could not parse photo refs: booking={bp_url} '
+                 f'chat={chat_url}')
+        if bp_pid == ch_pid:
+            snap('chat-shared-samerow'); dump_logcat()
+            fail('chat message references the booking photo row — '
+                 'separate access classes required')
+        # Same bytes on both rows — verify by hashing fetched bodies.
+        st1, bp_bytes = api_fetch_bytes(bp_url, tok=_tok)
+        st2, ch_bytes = api_fetch_bytes(chat_url, tok=_tok)
+        if st1 != 200 or st2 != 200 or not bp_bytes or not ch_bytes:
+            snap('chat-shared-fetch'); dump_logcat()
+            fail(f'participant fetch failed: booking={st1} chat={st2}')
+        if hashlib.sha256(bp_bytes).hexdigest() \
+                != hashlib.sha256(ch_bytes).hexdigest():
+            snap('chat-shared-diffsha'); dump_logcat()
+            fail('booking photo and chat attachment bytes differ — '
+                 'not the shared-bytes case')
+        # The booking photo's capability URL must still be fetchable
+        # anonymously — its row never became chat media.
+        st3, _ = api_fetch_bytes(bp_url)
+        if st3 != 200:
+            snap('chat-shared-capdead'); dump_logcat()
+            fail(f'booking photo ?k= fetch broke after chat share: {st3}')
+        # The chat row must NOT be fetchable on the key alone.
+        st4, _ = api_fetch_bytes(chat_url)
+        if st4 != 404:
+            snap('chat-shared-chatopen'); dump_logcat()
+            fail(f'chat photo fetchable without Bearer: {st4}')
+        # Provider (participant) Bearer fetches the chat row fine —
+        # fresh token, the CHAT_SEED one may be past its TTL by now.
+        _ptok, _ = api_session(PROV_EMAIL, PROV_PASSWORD)
+        st5, _ = api_fetch_bytes(chat_url, tok=_ptok)
+        if st5 != 200:
+            snap('chat-shared-prov'); dump_logcat()
+            fail(f'provider Bearer fetch of chat photo failed: {st5}')
+        # A message carrying the BOOKING-row URL normalizes onto the
+        # existing chat row — and a same-key retry replays it.
+        tk = f'e2e-twin-{int(time.time())}'
+        r1 = api_send_image(_tok, bid, bp_url, tk)
+        twin_url = ((r1.get('rows') or [{}])[0].get('image_url')) or ''
+        if '/v1/photos/' + ch_pid not in twin_url:
+            snap('chat-shared-twin'); dump_logcat()
+            fail(f'booking-row ref did not normalize to chat row: '
+                 f'{r1}')
+        r2 = api_send_image(_tok, bid, bp_url, tk)
+        if (r2.get('rows') or [{}])[0].get('id') \
+                != (r1.get('rows') or [{}])[0].get('id'):
+            snap('chat-shared-replay'); dump_logcat()
+            fail('normalized-ref same-key retry did not replay')
+        note('shared-photo ok (separate rows, same sha, ?k= preserved)')
     assert_no_hosted()
     note('CHAT_IMAGE ok (picked + sent via UI; VPS capability URL)')
 
@@ -2319,6 +2546,66 @@ def main():
     if not ui_wait_pred(lambda t, d, c: p2c2_msg.lower() in t.lower(), 45):
         snap('chat-prov-verify'); dump_logcat()
         fail('provider reply not rendered after send')
+    if shared_url:
+        # Reopen the booking screen AFTER the same-bytes chat send: the
+        # booking photo must still render — the shared bytes' chat row is
+        # a separate photo, so ?k= on the booking row stayed valid. The
+        # 'photo loaded' check is scoped to NEW logcat lines (the first
+        # open already logged one; logcat -c would also erase earlier
+        # no-hosted evidence).
+        out_before = sh('adb', 'logcat', '-d', timeout=60,
+                        check=False).splitlines()
+        n_before = len(out_before)
+        sh('adb', 'shell', 'input', 'keyevent', '4', check=False)
+        time.sleep(1.5)
+        if not tap_node(lambda t, d, c: t.strip().lower() == 'requests',
+                        'Requests tab', 15):
+            snap('shared-no-requests'); dump_logcat()
+            fail('Requests tab not found for photo recheck')
+        tap_node(lambda t, d, c: t.strip().lower() == 'all', 'All filter', 6,
+                 quiet=True)
+        ui_wait_pred(lambda t, d, c: 'e2e provider rd' in t.lower(), 45)
+        if not tap_node(lambda t, d, c: 'e2e provider rd' in t.lower(),
+                        'booking card', 15):
+            snap('shared-no-card'); dump_logcat()
+            fail('booking card not found on Requests (All)')
+        detail_up = False
+        for _ in range(6):
+            ui_dump()
+            if find_node(lambda t, d, c: 'booking detail' in t.lower()
+                         or 'photos' in t.lower()):
+                detail_up = True
+                break
+            time.sleep(2)
+        if not detail_up:
+            snap('shared-no-detail'); dump_logcat()
+            fail('booking detail did not reopen')
+        photo_card = False
+        for _ in range(6):
+            ui_dump()
+            if find_node(lambda t, d, c: t.strip().lower() == 'photos'):
+                photo_card = True
+                break
+            scroll_down(1)
+        if not photo_card:
+            snap('shared-no-photocard'); dump_logcat()
+            fail('Photos card gone after chat share')
+        loaded = False
+        for _ in range(10):
+            out = sh('adb', 'logcat', '-d', timeout=60,
+                     check=False).splitlines()
+            tail = out[n_before:] if len(out) >= n_before else out
+            if any('photo loaded' in l and '/v1/photos/' in l
+                   for l in tail):
+                loaded = True
+                break
+            time.sleep(2)
+        if not loaded:
+            snap('shared-photo-dead'); dump_logcat()
+            fail('booking photo bytes no longer load after chat share — '
+                 'capability URL broken by the chat reference')
+        note('booking photo still loads for the provider after the '
+             'same-bytes chat send')
     note('CHAT_PROV ok (provider read + replied via UI)')
 
     STAGE = 'CHAT_READ'

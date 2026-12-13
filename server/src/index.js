@@ -348,18 +348,20 @@ fastify.post('/v1/bookings/:id/photos', { preHandler: fastify.auth }, async (req
     await client.query('BEGIN');
     await client.query('SELECT id FROM bookings WHERE id=$1 FOR UPDATE', [b.id]);
     const { rows: [c] } = await client.query(
-      'SELECT count(*)::int AS n FROM booking_photos WHERE booking_id=$1', [b.id]);
+      `SELECT count(*)::int AS n FROM booking_photos
+        WHERE booking_id=$1 AND kind='booking'`, [b.id]);
     if (c.n >= MAX_PHOTOS_PER_BOOKING) {
       await client.query('ROLLBACK');
       return reply.code(409).send({ error: 'photo limit reached (8 per booking)' });
     }
     const { rows: [ins] } = await client.query(
       `INSERT INTO booking_photos(booking_id,filename,content_type,size,sha256,uploaded_by)
-       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (booking_id,sha256) DO NOTHING RETURNING *`,
+       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (booking_id,sha256,kind) DO NOTHING RETURNING *`,
       [b.id, rel, ct, buf.length, sha, req.user.sub]);
     if (!ins) {
       const { rows: [dup] } = await client.query(
-        'SELECT * FROM booking_photos WHERE booking_id=$1 AND sha256=$2', [b.id, sha]);
+        `SELECT * FROM booking_photos
+          WHERE booking_id=$1 AND sha256=$2 AND kind='booking'`, [b.id, sha]);
       await client.query('COMMIT');
       return reply.code(200).send({ photo: photoRow(dup) });
     }
@@ -385,7 +387,8 @@ fastify.get('/v1/bookings/:id/photos', { preHandler: fastify.auth }, async (req,
   const b = await loadBookingAuthorized(req.params.id, req.user);
   if (!b) return reply.code(404).send({ error: 'booking not found' });
   const { rows } = await pool.query(
-    'SELECT * FROM booking_photos WHERE booking_id=$1 ORDER BY created_at', [b.id]);
+    `SELECT * FROM booking_photos WHERE booking_id=$1 AND kind='booking'
+      ORDER BY created_at`, [b.id]);
   return { photos: rows.map(photoRow) };
 });
 
@@ -462,7 +465,8 @@ fastify.get('/v1/photos/:pid', async (req, reply) => {
   // Chat media requires authenticated participant access — the ?k=
   // capability is only honored for photos that never became an
   // attachment (pre-booking uploads, photo_urls-bound photos).
-  const byKey = !p.in_chat && req.query.k && p.access_key && req.query.k === p.access_key;
+  const byKey = !p.in_chat && p.kind !== 'chat'
+    && req.query.k && p.access_key && req.query.k === p.access_key;
   let byUser = user && (user.role === 'admin' || p.uploaded_by === user.sub
     || (p.booking_id && (p.customer_id === user.sub || p.provider_id === user.sub)));
   if (!byUser && user && p.in_chat) {
@@ -742,7 +746,8 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
         .filter(Boolean);
       for (const pid of photoIds) {
         await client.query(
-          'UPDATE booking_photos SET booking_id=$1 WHERE id=$2 AND uploaded_by=$3 AND booking_id IS NULL',
+          `UPDATE booking_photos SET booking_id=$1, kind='booking'
+            WHERE id=$2 AND uploaded_by=$3 AND booking_id IS NULL`,
           [b.id, pid, req.user.sub]);
       }
       // Same-transaction provider notification — identical to POST /v1/bookings:
@@ -812,23 +817,41 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
       //     existing bound row's reference (the durable attachment).
       //   - unlinked, no same-sha bound -> bind it after the insert.
       let bindPhotoId = null;
+      let twinOf = null;
       const imgRef = typeof imageUrl === 'string'
         ? imageUrl.match(/\/v1\/photos\/([0-9a-f-]{36})/i) : null;
       if (imgRef) {
         const { rows: [ph] } = await client.query(
-          'SELECT id, booking_id, uploaded_by, sha256 FROM booking_photos WHERE id=$1',
+          'SELECT id, booking_id, uploaded_by, sha256, kind FROM booking_photos WHERE id=$1',
           [imgRef[1]]);
         if (!ph || ph.uploaded_by !== req.user.sub
             || (ph.booking_id !== null && ph.booking_id !== b.id)) {
           await client.query('ROLLBACK');
           return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
         }
-        if (ph.booking_id === null) {
+        const chatCanon = async () => {
           const { rows: [canon] } = await client.query(
-            'SELECT id, access_key FROM booking_photos WHERE booking_id=$1 AND sha256=$2 ORDER BY created_at LIMIT 1',
-            [b.id, ph.sha256]);
+            `SELECT id, access_key FROM booking_photos
+              WHERE booking_id=$1 AND sha256=$2 AND kind='chat'
+              ORDER BY created_at LIMIT 1`, [b.id, ph.sha256]);
+          return canon || null;
+        };
+        if (ph.booking_id === null) {
+          // Unlinked upload: reuse the chat attachment a same-bytes send
+          // already bound here, else bind this row as kind='chat' after
+          // the insert. A same-sha 'booking' row must NOT be reused — a
+          // message reference would kill its ?k= capability.
+          const canon = await chatCanon();
           if (canon) imageUrl = canonicalPhotoUrl(imageUrl, canon);
           else bindPhotoId = ph.id;
+        } else if (ph.kind !== 'chat') {
+          // A declared booking photo referenced as a chat attachment
+          // (same-key retry of a pre-migration ref, or a client echoing
+          // photo_urls): keep the access classes on separate rows —
+          // resolve to the chat twin, minted after the insert if absent.
+          const canon = await chatCanon();
+          if (canon) imageUrl = canonicalPhotoUrl(imageUrl, canon);
+          else twinOf = ph.id;
         }
       }
       const { rows: [m] } = await client.query(
@@ -849,37 +872,59 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
           return reply.code(409).send({ error: 'client_key reused with different content' });
         return reply.code(200).send({ rows: [existing] });
       }
-      if (bindPhotoId) {
-        // Bind the unlinked upload to this booking. SAVEPOINT: a
-        // concurrent send binding identical bytes first would otherwise
-        // abort the whole transaction on the (booking_id, sha256)
-        // unique index — recover instead of continuing a dead txn.
+      if (bindPhotoId || twinOf) {
+        // Ensure a kind='chat' row for these bytes exists on this booking:
+        // bind the unlinked upload (bindPhotoId) or mint a twin of the
+        // declared booking photo (twinOf) sharing the same file. The
+        // booking row stays kind='booking' so its ?k= capability keeps
+        // working; the message always lands on a chat-access row.
+        // SAVEPOINT: a concurrent send winning the (booking_id, sha256,
+        // 'chat') race would otherwise abort the transaction — recover
+        // instead of continuing a dead txn.
         await client.query('SAVEPOINT claim_photo');
         try {
-          const { rowCount } = await client.query(
-            'UPDATE booking_photos SET booking_id=$1 WHERE id=$2 AND booking_id IS NULL',
-            [b.id, bindPhotoId]);
-          if (rowCount !== 1) {
-            // Another send bound it first — fine if it landed on THIS
-            // booking (the reference already points at the bound row).
-            const { rows: [ph2] } = await client.query(
-              'SELECT booking_id FROM booking_photos WHERE id=$1', [bindPhotoId]);
-            if (!ph2 || ph2.booking_id !== b.id) {
-              await client.query('ROLLBACK');
-              return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
+          if (bindPhotoId) {
+            const { rowCount } = await client.query(
+              `UPDATE booking_photos SET booking_id=$1, kind='chat'
+                WHERE id=$2 AND booking_id IS NULL`, [b.id, bindPhotoId]);
+            if (rowCount !== 1) {
+              // Another txn bound it first — fine only if it landed here
+              // as a chat attachment (the ref already points at it).
+              const { rows: [ph2] } = await client.query(
+                'SELECT booking_id, kind FROM booking_photos WHERE id=$1',
+                [bindPhotoId]);
+              if (!ph2 || ph2.booking_id !== b.id) {
+                await client.query('ROLLBACK');
+                return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
+              }
+              if (ph2.kind !== 'chat') twinOf = bindPhotoId;
             }
+          }
+          if (twinOf) {
+            const { rows: [twin] } = await client.query(
+              `INSERT INTO booking_photos
+                 (booking_id, filename, content_type, size, sha256, uploaded_by,
+                  access_key, kind)
+               SELECT booking_id, filename, content_type, size, sha256, uploaded_by,
+                      encode(gen_random_bytes(24), 'hex'), 'chat'
+                 FROM booking_photos WHERE id=$1
+               RETURNING id, access_key`, [twinOf]);
+            imageUrl = canonicalPhotoUrl(imageUrl, twin);
+            await client.query('UPDATE messages SET image_url=$1 WHERE id=$2',
+              [imageUrl, m.id]);
+            m.image_url = imageUrl;
           }
         } catch (e) {
           if (e.code !== '23505') throw e;
           await client.query('ROLLBACK TO SAVEPOINT claim_photo');
-          // A concurrent send bound identical bytes first — the canonical
+          // A concurrent send won the kind='chat' race — the canonical
           // row exists now; re-point the message we just inserted at it.
           const { rows: [canon2] } = await client.query(
             `SELECT bp.id, bp.access_key FROM booking_photos bp
-              WHERE bp.booking_id=$1
+              WHERE bp.booking_id=$1 AND bp.kind='chat'
                 AND bp.sha256=(SELECT sha256 FROM booking_photos WHERE id=$2)
               LIMIT 1`,
-            [b.id, bindPhotoId]);
+            [b.id, bindPhotoId || twinOf]);
           if (!canon2) {
             await client.query('ROLLBACK');
             return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
