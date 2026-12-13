@@ -48,7 +48,7 @@ jobs:
   # code path the web preview uses) instead of hosted Supabase.
   android-e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       EXPO_PUBLIC_API_BASE: https://134.255.225.158:8443/api
       E2E_EMAIL: customer1@staging.servicehub.local
