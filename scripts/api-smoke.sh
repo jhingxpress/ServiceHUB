@@ -288,7 +288,13 @@ IMID=$(echo "$IM" | J "['rows'][0]['id']")
 ck "image message insert -> id" "$([ -n "$IMID" ] && [ "$IMID" != None ] && echo yes)" yes
 ck "attachment claimed: provider fetches photo" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$CPID -H "Authorization: Bearer $AT2")" 200
 ck "attachment claimed: stranger -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$CPID -H "Authorization: Bearer $AT3")" 404
-ck "capability URL still works (no auth)" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/photos/$CPID?k=$CKEY")" 200
+# Chat media requires authenticated participant access — the ?k=
+# capability no longer fetches a photo referenced by a message.
+ck "chat photo: capability key alone -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/photos/$CPID?k=$CKEY")" 404
+ck "chat photo: no credentials -> 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$CPID)" 404
+# Booking photos keep the capability model — UID2 is bound to $BID via
+# photo_urls only, never referenced by a message.
+ck "booking photo: capability key -> 200" "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/photos/$UID2?k=$UKEY")" 200
 IM_REPLAY=$(curl -s -w '\n%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$IM_BODY")
 ck "image msg replay same id" "$(echo "$IM_REPLAY" | head -1 | J "['rows'][0]['id']")" "$IMID"
 ck "image msg replay is 200" "$(echo "$IM_REPLAY" | tail -1)" 200
@@ -305,7 +311,7 @@ FKP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT3" -H 'content-
 FPID=$(echo "$FKP" | J "['photo']['id']"); FKEY=$(echo "$FKP" | J "['photo']['access_key']")
 ck "foreign attachment -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$FPID?k=$FKEY\",\"client_key\":\"$IMCK-f\"}")" 403
 ck "foreign photo stays unlinked" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$FPID -H "Authorization: Bearer $AT1")" 404
-ck "no phantom image message" "$(curl -s $B/v1/bookings/$RBID/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for m in d['messages'] if m.get('client_key')=='$IMCK-f'))")" 0
+ck "no phantom image message" "$(curl -s $B/v1/rest/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for m in d['rows'] if m.get('client_key')=='$IMCK-f'))")" 0
 # An attachment bound to this booking can't be re-bound to another one.
 ck "claimed photo on other booking -> 403" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$BID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$CPID?k=$CKEY\",\"client_key\":\"$IMCK-x\"}")" 403
 # Re-uploading the SAME bytes after the photo was claimed must mint a
@@ -316,6 +322,37 @@ RUP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-
 RPID=$(echo "$RUP" | J "['photo']['id']"); RKEY=$(echo "$RUP" | J "['photo']['access_key']")
 ck "re-upload of claimed bytes -> fresh id" "$([ -n "$RPID" ] && [ "$RPID" != None ] && [ "$RPID" != "$CPID" ] && echo yes)" yes
 ck "re-uploaded attachment claims -> id" "$(curl -s -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$RPID?k=$RKEY\",\"client_key\":\"$IMCK-r\"}" | J "['rows'][0]['id']" | python3 -c "import sys,uuid;u=sys.stdin.read().strip();print('ok' if u and u!='None' else 'bad')")" ok
+# The stored reference normalizes onto the bound photo — the message
+# carries the durable booking-linked attachment, not the unlinked dup.
+ck "stored ref normalized to bound photo" "$(curl -s $B/v1/rest/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print([ (m.get('image_url') or '') for m in d['rows'] if m.get('client_key')=='$IMCK-r'][0])" | grep -c "/v1/photos/$CPID")" 1
+# A same-key retry carrying the RAW duplicate URL must still replay the
+# normalized row — the contract compares canonical references.
+ck "normalized-ref retry replays -> 200" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$RPID?k=$RKEY\",\"client_key\":\"$IMCK-r\"}")" 200
+ck "normalized-ref retry stays one row" "$(curl -s $B/v1/rest/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for m in d['rows'] if m.get('client_key')=='$IMCK-r'))")" 1
+# Two intentional sends of identical bytes racing each other: both are
+# real messages (distinct keys), one attachment binds, the other
+# resolves to it — exactly one bound row, every stored ref fetchable.
+NSTAT_BEFORE=$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n.get('type')=='chat_message' and (n.get('body') or '')=='photo'))")
+printf 'd\x89PNG\r\n\x1a\nracepng%s' "$RANDOM" > "$IDEM_DIR/d.png"
+DP=$(curl -s -X POST $B/v1/uploads -H "Authorization: Bearer $AT1" -H 'content-type: image/png' --data-binary @"$IDEM_DIR/d.png")
+DPID=$(echo "$DP" | J "['photo']['id']"); DPKEY=$(echo "$DP" | J "['photo']['access_key']")
+DBODY() { echo "{\"booking_id\":\"$RBID\",\"receiver_id\":\"$PROV\",\"content\":null,\"message_type\":\"image\",\"image_url\":\"$B/v1/photos/$DPID?k=$DPKEY\",\"client_key\":\"$IMCK-p$1\"}"; }
+curl -s -o "$IDEM_DIR/p1.json" -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$(DBODY 1)" > "$IDEM_DIR/p1.code" &
+curl -s -o "$IDEM_DIR/p2.json" -w '%{http_code}' -X POST $B/v1/rest/messages -H "Authorization: Bearer $AT1" -H 'content-type: application/json' -d "$(DBODY 2)" > "$IDEM_DIR/p2.code" &
+wait
+P1C=$(cat "$IDEM_DIR/p1.code"); P2C=$(cat "$IDEM_DIR/p2.code")
+P1ID=$(J "['rows'][0]['id']" < "$IDEM_DIR/p1.json"); P2ID=$(J "['rows'][0]['id']" < "$IDEM_DIR/p2.json")
+ck "concurrent identical-bytes sends both commit" "$( ([ "$P1C" = 200 ] || [ "$P1C" = 201 ]) && ([ "$P2C" = 200 ] || [ "$P2C" = 201 ]) && [ "$P1ID" != "$P2ID" ] && [ "$P1ID" != None ] && [ "$P2ID" != None ] && echo yes)" yes
+NSTAT_AFTER=$(curl -s $B/v1/notifications -H "Authorization: Bearer $AT2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(1 for n in d['notifications'] if n.get('booking_id')=='$RBID' and n.get('type')=='chat_message' and (n.get('body') or '')=='photo'))")
+ck "concurrent sends -> one notification each" "$((NSTAT_AFTER - NSTAT_BEFORE))" 2
+ck "raced attachment fetchable by participant" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$DPID -H "Authorization: Bearer $AT2")" 200
+ck "raced attachment denied to stranger" "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/photos/$DPID -H "Authorization: Bearer $AT3")" 404
+BADREF=0; NREF=0
+while read -r u; do
+  NREF=$((NREF + 1))
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "$u" -H "Authorization: Bearer $AT2")" = 200 ] || BADREF=$((BADREF + 1))
+done < <(curl -s $B/v1/rest/messages -H "Authorization: Bearer $AT1" | python3 -c "import sys,json;d=json.load(sys.stdin);[print(m['image_url']) for m in d['rows'] if m.get('message_type')=='image' and m.get('image_url')]")
+ck "stored image refs all fetchable" "$BADREF/$NREF" "0/$NREF"
 
 P "booking-status race"
 # The transition legality check lives inside the UPDATE's WHERE — under a

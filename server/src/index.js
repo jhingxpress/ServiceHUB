@@ -317,6 +317,18 @@ for (const t of Object.keys(PHOTO_TYPES)) {
   fastify.addContentTypeParser(t, { parseAs: 'buffer', bodyLimit: MAX_PHOTO_BYTES }, (req, body, done) => done(null, body));
 }
 const photoRow = (r) => ({ id: r.id, filename: r.filename, content_type: r.content_type, size: r.size, created_at: r.created_at });
+// Re-point a stored /v1/photos URL at a different photo row (same bytes,
+// canonical attachment) — preserves scheme/host/path prefix and swaps
+// the capability key to the target row's.
+const canonicalPhotoUrl = (rawUrl, photo) => {
+  try {
+    const u = new URL(rawUrl);
+    u.pathname = u.pathname.replace(
+      /\/v1\/photos\/[0-9a-f-]{36}/i, `/v1/photos/${photo.id}`);
+    if (photo.access_key) u.searchParams.set('k', photo.access_key);
+    return u.toString();
+  } catch { return rawUrl; }
+};
 
 // Upload: authorized for the booking's customer or assigned provider.
 // Dedupe by (booking_id, sha256): a lost-response retry returns the same row.
@@ -438,16 +450,32 @@ fastify.post('/v1/uploads', { preHandler: fastify.auth }, async (req, reply) => 
 fastify.get('/v1/photos/:pid', async (req, reply) => {
   if (!/^[0-9a-f-]{36}$/i.test(req.params.pid)) return reply.code(404).send({ error: 'photo not found' });
   const { rows: [p] } = await pool.query(
-    `SELECT bp.*, b.customer_id, b.provider_id
+    `SELECT bp.*, b.customer_id, b.provider_id,
+            EXISTS (SELECT 1 FROM messages m
+                     WHERE m.image_url LIKE '%/v1/photos/' || bp.id || '%') AS in_chat
        FROM booking_photos bp LEFT JOIN bookings b ON b.id = bp.booking_id
       WHERE bp.id=$1`, [req.params.pid]);
   if (!p) return reply.code(404).send({ error: 'photo not found' });
   const h = req.headers.authorization || '';
   let user = null;
   if (h.startsWith('Bearer ')) { try { user = jwt.verify(h.slice(7), JWT_SECRET); } catch { /* invalid */ } }
-  const byKey = req.query.k && p.access_key && req.query.k === p.access_key;
-  const byUser = user && (user.role === 'admin' || p.uploaded_by === user.sub
+  // Chat media requires authenticated participant access — the ?k=
+  // capability is only honored for photos that never became an
+  // attachment (pre-booking uploads, photo_urls-bound photos).
+  const byKey = !p.in_chat && req.query.k && p.access_key && req.query.k === p.access_key;
+  let byUser = user && (user.role === 'admin' || p.uploaded_by === user.sub
     || (p.booking_id && (p.customer_id === user.sub || p.provider_id === user.sub)));
+  if (!byUser && user && p.in_chat) {
+    // Unlinked duplicate uploads referenced by a message still resolve
+    // to the conversation's participants (migration 011 binds them;
+    // this covers anything not yet migrated).
+    const { rows: [part] } = await pool.query(
+      `SELECT 1 FROM messages m JOIN bookings b2 ON b2.id = m.booking_id
+        WHERE m.image_url LIKE '%/v1/photos/' || $1 || '%'
+          AND (b2.customer_id = $2 OR b2.provider_id = $2) LIMIT 1`,
+      [p.id, user.sub]);
+    byUser = !!part;
+  }
   if (!byKey && !byUser) return reply.code(404).send({ error: 'photo not found' });
   const file = path.join(UPLOAD_DIR, p.filename);
   if (!file.startsWith(path.resolve(UPLOAD_DIR)) || !fs.existsSync(file))
@@ -769,12 +797,40 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
     const receiver = req.user.sub === b.customer_id ? b.provider_id : b.customer_id;
     const content = body.content || '';
     const msgType = body.message_type || 'text';
-    const imageUrl = body.image_url || null;
+    let imageUrl = body.image_url || null;
     const clientKey = typeof body.client_key === 'string' && body.client_key
       ? body.client_key.slice(0, 128) : null;
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      // Resolve the /v1/photos attachment reference BEFORE inserting so
+      // the stored row and any same-key retry compare against the same
+      // canonical (booking-linked) URL. Rules:
+      //   - must be the sender's own upload, unlinked or bound to THIS
+      //     booking (someone else's or an elsewhere-bound photo -> 403).
+      //   - unlinked + identical bytes already bound here -> store the
+      //     existing bound row's reference (the durable attachment).
+      //   - unlinked, no same-sha bound -> bind it after the insert.
+      let bindPhotoId = null;
+      const imgRef = typeof imageUrl === 'string'
+        ? imageUrl.match(/\/v1\/photos\/([0-9a-f-]{36})/i) : null;
+      if (imgRef) {
+        const { rows: [ph] } = await client.query(
+          'SELECT id, booking_id, uploaded_by, sha256 FROM booking_photos WHERE id=$1',
+          [imgRef[1]]);
+        if (!ph || ph.uploaded_by !== req.user.sub
+            || (ph.booking_id !== null && ph.booking_id !== b.id)) {
+          await client.query('ROLLBACK');
+          return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
+        }
+        if (ph.booking_id === null) {
+          const { rows: [canon] } = await client.query(
+            'SELECT id, access_key FROM booking_photos WHERE booking_id=$1 AND sha256=$2 ORDER BY created_at LIMIT 1',
+            [b.id, ph.sha256]);
+          if (canon) imageUrl = canonicalPhotoUrl(imageUrl, canon);
+          else bindPhotoId = ph.id;
+        }
+      }
       const { rows: [m] } = await client.query(
         `INSERT INTO messages(booking_id,sender_id,receiver_id,content,message_type,image_url,client_key)
          VALUES($1,$2,$3,$4,$5,$6,$7)
@@ -793,42 +849,45 @@ fastify.post('/v1/rest/:table', { preHandler: fastify.auth }, async (req, reply)
           return reply.code(409).send({ error: 'client_key reused with different content' });
         return reply.code(200).send({ rows: [existing] });
       }
-      // A /v1/photos capability URL in image_url claims the photo onto this
-      // booking — same rule as photo_urls on booking create — so bearer
-      // access is limited to the conversation's participants (the ?k=
-      // capability keeps <img> tags working either way). Someone else's or
-      // an elsewhere-bound photo rolls the whole send back.
-      const imgRef = typeof imageUrl === 'string'
-        ? imageUrl.match(/\/v1\/photos\/([0-9a-f-]{36})/i) : null;
-      if (imgRef) {
-        const { rows: [ph] } = await client.query(
-          'SELECT id, booking_id, uploaded_by, sha256 FROM booking_photos WHERE id=$1',
-          [imgRef[1]]);
-        let ok = !!ph && ph.uploaded_by === req.user.sub;
-        if (ok && ph.booking_id === null) {
-          // Unlinked upload — bind it, unless identical bytes are already
-          // attached to this booking ((booking_id, sha256) is unique; the
-          // capability URL in image_url carries access either way).
-          const { rows: [sameSha] } = await client.query(
-            'SELECT id FROM booking_photos WHERE booking_id=$1 AND sha256=$2 AND id<>$3 LIMIT 1',
-            [b.id, ph.sha256, ph.id]);
-          if (!sameSha) {
-            try {
-              const { rowCount } = await client.query(
-                'UPDATE booking_photos SET booking_id=$1 WHERE id=$2 AND booking_id IS NULL',
-                [b.id, ph.id]);
-              ok = rowCount === 1;
-            } catch (e) {
-              // A concurrent send bound identical bytes first — satisfied.
-              if (e.code !== '23505') throw e;
+      if (bindPhotoId) {
+        // Bind the unlinked upload to this booking. SAVEPOINT: a
+        // concurrent send binding identical bytes first would otherwise
+        // abort the whole transaction on the (booking_id, sha256)
+        // unique index — recover instead of continuing a dead txn.
+        await client.query('SAVEPOINT claim_photo');
+        try {
+          const { rowCount } = await client.query(
+            'UPDATE booking_photos SET booking_id=$1 WHERE id=$2 AND booking_id IS NULL',
+            [b.id, bindPhotoId]);
+          if (rowCount !== 1) {
+            // Another send bound it first — fine if it landed on THIS
+            // booking (the reference already points at the bound row).
+            const { rows: [ph2] } = await client.query(
+              'SELECT booking_id FROM booking_photos WHERE id=$1', [bindPhotoId]);
+            if (!ph2 || ph2.booking_id !== b.id) {
+              await client.query('ROLLBACK');
+              return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
             }
           }
-        } else if (ok) {
-          ok = ph.booking_id === b.id;
-        }
-        if (!ok) {
-          await client.query('ROLLBACK');
-          return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
+        } catch (e) {
+          if (e.code !== '23505') throw e;
+          await client.query('ROLLBACK TO SAVEPOINT claim_photo');
+          // A concurrent send bound identical bytes first — the canonical
+          // row exists now; re-point the message we just inserted at it.
+          const { rows: [canon2] } = await client.query(
+            `SELECT bp.id, bp.access_key FROM booking_photos bp
+              WHERE bp.booking_id=$1
+                AND bp.sha256=(SELECT sha256 FROM booking_photos WHERE id=$2)
+              LIMIT 1`,
+            [b.id, bindPhotoId]);
+          if (!canon2) {
+            await client.query('ROLLBACK');
+            return reply.code(403).send({ error: 'attachment is not yours or is used elsewhere' });
+          }
+          imageUrl = canonicalPhotoUrl(imageUrl, canon2);
+          await client.query('UPDATE messages SET image_url=$1 WHERE id=$2',
+            [imageUrl, m.id]);
+          m.image_url = imageUrl;
         }
       }
       await client.query(

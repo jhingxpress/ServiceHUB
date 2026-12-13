@@ -1909,6 +1909,7 @@ def main():
     do_signin(PROV_EMAIL, PROV_PASSWORD)
     wait_dashboard(extra_markers=('requests', 'earnings', 'schedule',
                                   'active jobs', 'settings'))
+    sh('adb', 'shell', 'logcat', '-c', check=False)  # scope to provider session
     note('PROVIDER_SIGNIN ok (provider dashboard)')
 
     STAGE = 'PROVIDER_REQUEST'
@@ -2269,6 +2270,7 @@ def main():
     do_signin(PROV_EMAIL, PROV_PASSWORD)
     wait_dashboard(extra_markers=('requests', 'earnings', 'schedule',
                                   'active jobs', 'settings'))
+    sh('adb', 'shell', 'logcat', '-c', check=False)  # scope to provider session
     if not tap_node(lambda t, d, c: t.strip().lower() == 'messages',
                     'Messages tab', 20):
         snap('chat-prov-no-tab'); dump_logcat()
@@ -2299,6 +2301,18 @@ def main():
     if not img_prov:
         snap('chat-prov-no-img'); dump_logcat()
         fail('image bubble not visible in provider room')
+    # The bubble must be more than a placeholder: the receiver's client
+    # fetched the bytes through the participant-auth path (Bearer on the
+    # capability URL) — onLoad logs 'Thumbnail loaded' with the ref.
+    try:
+        out = sh('adb', 'logcat', '-d', timeout=60, check=False)
+        img_fetches = [l for l in out.splitlines()
+                       if 'Thumbnail loaded' in l and '/v1/photos/' in l]
+    except Exception:
+        img_fetches = []
+    if not img_fetches:
+        snap('chat-prov-no-fetch'); dump_logcat()
+        fail('provider image bubble rendered but no VPS fetch logged')
     if not chat_send(p2c2_msg):
         snap('chat-prov-send'); dump_logcat()
         fail('provider could not send a reply')

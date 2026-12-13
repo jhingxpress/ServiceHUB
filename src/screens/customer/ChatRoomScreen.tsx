@@ -76,8 +76,26 @@ export default function ChatRoomScreen() {
 
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
-  const [viewerImages, setViewerImages] = useState<{ uri: string }[]>([]);
+  const [viewerImages, setViewerImages] = useState<{ uri: string; headers?: Record<string, string> }[]>([]);
   const [signedImageUrls, setSignedImageUrls] = useState<Record<string, string>>({});
+  // VPS chat media requires an authenticated participant — the ?k=
+  // capability in stored URLs no longer fetches attachments on its own.
+  const [apiToken, setApiToken] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isApiBackend) return;
+    let live = true;
+    const pull = async () => {
+      const { data } = await supabase.auth.getSession();
+      if (live) setApiToken(data.session?.access_token ?? null);
+    };
+    pull();
+    const t = setInterval(pull, 5 * 60 * 1000);
+    return () => { live = false; clearInterval(t); };
+  }, []);
+  const chatImageSource = (url: string) =>
+    isApiBackend && apiToken && url.includes('/v1/photos/')
+      ? { uri: url, headers: { Authorization: `Bearer ${apiToken}` } }
+      : { uri: url };
 
   const generateSignedUrls = useCallback(async (msgs: Message[]) => {
     const imageMsgs = msgs.filter((m) => m.message_type === 'image' && m.image_url);
@@ -286,12 +304,16 @@ export default function ChatRoomScreen() {
     allImageUrls.forEach((u, i) => console.log(`[ChatViewer] allImageUrls[${i}]:`, u));
     const idx = allImageUrls.indexOf(imageUrl);
     console.log('[ChatViewer] resolved index:', idx);
-    const images = allImageUrls.map((uri) => ({ uri }));
+    const images = allImageUrls.map((uri) => chatImageSource(uri));
 
     // Pre-fetch dimensions — if getSize fails, the URL is the problem
     images.forEach((img, i) => {
       console.log(`[ChatViewer] calling Image.getSize for [${i}]:`, img.uri);
-      Image.getSize(
+      const getSize = img.headers
+        ? (u: string, ok: (w: number, h: number) => void, err: (e: unknown) => void) =>
+            Image.getSizeWithHeaders(u, img.headers!, ok, err)
+        : Image.getSize;
+      getSize(
         img.uri,
         (width, height) => {
           console.log(`[ChatViewer] getSize OK [${i}]: ${width}x${height} uri=${img.uri}`);
@@ -501,7 +523,7 @@ export default function ChatRoomScreen() {
               }}
             >
               <Image
-                source={{ uri: resolvedImageUrl }}
+                source={chatImageSource(resolvedImageUrl)}
                 style={styles.chatImage}
                 resizeMode="cover"
                 onLoad={() => console.log('[ChatRoom][IMG] Thumbnail loaded:', resolvedImageUrl)}
