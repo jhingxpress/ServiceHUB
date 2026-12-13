@@ -887,14 +887,38 @@ def pick_gallery_photo(timeout_s=90, expect_alert=True, expect_crop=True,
         snap('gallery-empty'); dump_logcat()
         fail('photo picker showed no thumbnails')
     # Multi-select pickers (booking form) need an explicit confirm — the
-    # selected thumb just gets a checkmark otherwise.
+    # selected thumb just gets a checkmark otherwise. The button text
+    # carries the count ('Add (1)'), so match by prefix.
     if multi_select:
         time.sleep(1.5)
+        confirmed = False
         for label in ('add', 'done', 'select', 'ok'):
-            if tap_node(lambda t, d, c: t.strip().lower() == label
+            if tap_node(lambda t, d, c: t.strip().lower().startswith(label)
                         and c == 'true', label, 4, quiet=True):
                 note(f'multi-select confirmed via "{label}"')
+                confirmed = True
                 break
+        if not confirmed:
+            # 'Add (n)' sits bottom-right in the system picker.
+            ui_dump()
+            try:
+                root = ET.fromstring(UI_XML)
+                cand = None
+                for el in root.iter('node'):
+                    if el.get('clickable') != 'true':
+                        continue
+                    m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',
+                                 el.get('bounds') or '')
+                    if not m:
+                        continue
+                    x1, y1, x2, y2 = map(int, m.groups())
+                    if y1 > 2000 and (cand is None or x1 > cand[0]):
+                        cand = ((x1 + x2) // 2, (y1 + y2) // 2)
+                if cand:
+                    tap_xy(*cand)
+                    note(f'multi-select confirmed via bottom-right {cand}')
+            except ET.ParseError:
+                pass
     if not expect_crop:
         time.sleep(2)
         return True
