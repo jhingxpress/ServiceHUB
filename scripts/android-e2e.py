@@ -2406,36 +2406,28 @@ def main():
         fail(f'image_url not a VPS capability ref: '
              f'{[m.get("image_url") for m in img_msgs]}')
     if shared_url:
-        # Shared-photo contract: the chat send of identical bytes must be
-        # a DIFFERENT photo row than the booking photo — chat refs are
-        # participant-Bearer only while the booking row keeps ?k=.
+        # Shared-photo contract. NOTE: the app's two pickers encode
+        # differently — the booking form uses the raw library export
+        # (quality 0.7) while chat adds allowsEditing -> uCrop — so
+        # byte-identical sharing can't arise from two UI picks. The real
+        # shared-bytes case is the booking-row->chat-twin path below:
+        # sending the booking photo's OWN URL into the chat must resolve
+        # to a separate kind='chat' row (same bytes/file), never re-point
+        # the message at the booking row or reclassify it.
         bstate, _ = api_booking_state(_tok, bid)
         bp_url = ((bstate or {}).get('photo_urls') or [None])[0]
         chat_url = img_msgs[-1].get('image_url') or ''
-        bp_pid = (re.search(r'/v1/photos/([0-9a-f-]{36})', bp_url or '')
-                  or [None]) and re.search(
-                      r'/v1/photos/([0-9a-f-]{36})', bp_url).group(1)
-        ch_pid = re.search(r'/v1/photos/([0-9a-f-]{36})', chat_url)
-        ch_pid = ch_pid.group(1) if ch_pid else None
-        if not bp_pid or not ch_pid:
+        bp_m = re.search(r'/v1/photos/([0-9a-f-]{36})', bp_url or '')
+        ch_m = re.search(r'/v1/photos/([0-9a-f-]{36})', chat_url)
+        if not bp_m or not ch_m:
             snap('chat-shared-nopid'); dump_logcat()
             fail(f'could not parse photo refs: booking={bp_url} '
                  f'chat={chat_url}')
+        bp_pid, ch_pid = bp_m.group(1), ch_m.group(1)
         if bp_pid == ch_pid:
             snap('chat-shared-samerow'); dump_logcat()
             fail('chat message references the booking photo row — '
                  'separate access classes required')
-        # Same bytes on both rows — verify by hashing fetched bodies.
-        st1, bp_bytes = api_fetch_bytes(bp_url, tok=_tok)
-        st2, ch_bytes = api_fetch_bytes(chat_url, tok=_tok)
-        if st1 != 200 or st2 != 200 or not bp_bytes or not ch_bytes:
-            snap('chat-shared-fetch'); dump_logcat()
-            fail(f'participant fetch failed: booking={st1} chat={st2}')
-        if hashlib.sha256(bp_bytes).hexdigest() \
-                != hashlib.sha256(ch_bytes).hexdigest():
-            snap('chat-shared-diffsha'); dump_logcat()
-            fail('booking photo and chat attachment bytes differ — '
-                 'not the shared-bytes case')
         # The booking photo's capability URL must still be fetchable
         # anonymously — its row never became chat media.
         st3, _ = api_fetch_bytes(bp_url)
@@ -2454,21 +2446,45 @@ def main():
         if st5 != 200:
             snap('chat-shared-prov'); dump_logcat()
             fail(f'provider Bearer fetch of chat photo failed: {st5}')
-        # A message carrying the BOOKING-row URL normalizes onto the
-        # existing chat row — and a same-key retry replays it.
+        # Send the BOOKING photo's own ref into the chat — the shared-
+        # bytes case on this booking. The stored ref must resolve to a
+        # different (chat-kind) row, and a same-key retry replays it.
         tk = f'e2e-twin-{int(time.time())}'
         r1 = api_send_image(_tok, bid, bp_url, tk)
         twin_url = ((r1.get('rows') or [{}])[0].get('image_url')) or ''
-        if '/v1/photos/' + ch_pid not in twin_url:
+        tw_m = re.search(r'/v1/photos/([0-9a-f-]{36})', twin_url)
+        if not tw_m or tw_m.group(1) == bp_pid:
             snap('chat-shared-twin'); dump_logcat()
-            fail(f'booking-row ref did not normalize to chat row: '
-                 f'{r1}')
+            fail(f'booking-row ref did not normalize to a chat row: {r1}')
+        twin_pid = tw_m.group(1)
+        # The twin shares the booking row's bytes (same file on disk) —
+        # the two references are different rows with identical content.
+        st6, bp_bytes = api_fetch_bytes(bp_url, tok=_tok)
+        st7, tw_bytes = api_fetch_bytes(twin_url, tok=_tok)
+        if st6 != 200 or st7 != 200 or not bp_bytes or not tw_bytes:
+            snap('chat-shared-fetch'); dump_logcat()
+            fail(f'shared-row fetch failed: booking={st6} twin={st7}')
+        if hashlib.sha256(bp_bytes).hexdigest() \
+                != hashlib.sha256(tw_bytes).hexdigest():
+            snap('chat-shared-diffsha'); dump_logcat()
+            fail('chat twin bytes differ from the booking photo')
+        # Twin is participant-only; booking row keeps ?k= after the twin
+        # exists (regression: a shared row once killed capability access).
+        st8, _ = api_fetch_bytes(twin_url)
+        if st8 != 404:
+            snap('chat-shared-twinopen'); dump_logcat()
+            fail(f'chat twin fetchable without Bearer: {st8}')
+        st9, _ = api_fetch_bytes(bp_url)
+        if st9 != 200:
+            snap('chat-shared-capdead2'); dump_logcat()
+            fail(f'booking photo ?k= broke after twin mint: {st9}')
         r2 = api_send_image(_tok, bid, bp_url, tk)
         if (r2.get('rows') or [{}])[0].get('id') \
                 != (r1.get('rows') or [{}])[0].get('id'):
             snap('chat-shared-replay'); dump_logcat()
             fail('normalized-ref same-key retry did not replay')
-        note('shared-photo ok (separate rows, same sha, ?k= preserved)')
+        note(f'shared-photo ok (booking {bp_pid[:8]} vs twin '
+             f'{twin_pid[:8]}, same sha, ?k= preserved)')
     assert_no_hosted()
     note('CHAT_IMAGE ok (picked + sent via UI; VPS capability URL)')
 
