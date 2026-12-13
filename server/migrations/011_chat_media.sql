@@ -26,9 +26,9 @@ UPDATE messages m
                      regexp_replace(m.image_url,
                        '/v1/photos/' || bp.id, '/v1/photos/' || canon.id),
                      'k=[0-9a-f]+', 'k=' || canon.access_key)
-  FROM booking_photos bp
-  JOIN booking_photos canon
-    ON canon.booking_id = m.booking_id AND canon.sha256 = bp.sha256
+  FROM booking_photos bp, booking_photos canon
  WHERE m.image_url LIKE '%/v1/photos/' || bp.id || '%'
    AND bp.booking_id IS NULL
-   AND bp.uploaded_by = m.sender_id;
+   AND bp.uploaded_by = m.sender_id
+   AND canon.booking_id = m.booking_id
+   AND canon.sha256 = bp.sha256;
