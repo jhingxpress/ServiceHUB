@@ -43,3 +43,4 @@ supabase/.temp/
 web-build/
 yarn-debug.*
 yarn-error.*
+__pycache__/
